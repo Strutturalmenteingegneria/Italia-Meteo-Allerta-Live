@@ -1,0 +1,6 @@
+{
+  "name": "Allerta Comune",
+  "description": "Meteo locale e allerte ufficiali di Protezione Civile nazionale e regionale per il tuo comune, con notifiche push.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

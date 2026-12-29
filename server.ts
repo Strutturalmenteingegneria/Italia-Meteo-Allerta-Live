@@ -1,0 +1,3868 @@
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import type {
+  AlertLevel,
+  BulletinMeta,
+  CurrentWeather,
+  DailyForecastItem,
+  DpcZoneRisks,
+  EarthquakeEvent,
+  EarthquakesResponse,
+  EmiliaRomagnaAlert,
+  HourlyForecastItem,
+  ItalyComuneItem,
+  MapZonePath,
+  MeteoAlarmWarning,
+  MunicipalOrdinancesResponse,
+  MunicipalityStatusResponse,
+  NationalAlertsResponse,
+  NationalMapResponse,
+  NationalZoneAlert,
+  OrdinanceLinkItem,
+  RegionalPortal,
+  RegionalSensorReading,
+  RegionalSensorsResponse,
+  SearchMunicipalityResult,
+  SensorCategory,
+  SensorThresholds,
+  ThresholdStatus,
+  WeatherPayload,
+} from './src/types.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const DPC_REPO = 'pcm-dpc/DPC-Bollettini-Criticita-Idrogeologica-Idraulica';
+const DPC_RAW_BASE = `https://raw.githubusercontent.com/${DPC_REPO}/master`;
+const DPC_NATIONAL_MAP = 'https://mappe.protezionecivile.gov.it/it/mappe-rischi/bollettino-di-criticita/';
+const METEOALARM_FEED = 'https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-italy';
+const ER_ALERT_API = 'https://allertameteo.regione.emilia-romagna.it/o/get-stato-allerta';
+
+const REGIONAL_PORTALS: RegionalPortal[] = [
+  { region: 'Abruzzo', label: 'Centro Funzionale Abruzzo', url: 'https://allarmeteo.regione.abruzzo.it/' },
+  { region: 'Basilicata', label: 'Centro Funzionale Basilicata', url: 'https://www.centrofunzionalebasilicata.it/' },
+  { region: 'Calabria', label: 'Protezione Civile Calabria', url: 'https://www.protezionecivilecalabria.it/' },
+  { region: 'Campania', label: 'Protezione Civile Campania', url: 'https://bollettinimeteo.regione.campania.it/' },
+  { region: 'Emilia-Romagna', label: 'Allerta Meteo Emilia-Romagna', url: 'https://allertameteo.regione.emilia-romagna.it/' },
+  { region: 'Friuli-Venezia Giulia', label: 'Protezione Civile FVG', url: 'https://www.protezionecivile.fvg.it/it/allerte' },
+  { region: 'Lazio', label: 'Centro Funzionale Lazio', url: 'https://www.regione.lazio.it/enti/protezionecivile' },
+  { region: 'Liguria', label: 'Allerta Liguria (ARPAL)', url: 'https://allertaliguria.regione.liguria.it/' },
+  { region: 'Lombardia', label: 'Allerta Lombardia', url: 'https://www.allertalom.regione.lombardia.it/' },
+  { region: 'Marche', label: 'Protezione Civile Marche', url: 'https://www.regione.marche.it/Regione-Utile/Protezione-Civile' },
+  { region: 'Molise', label: 'Protezione Civile Molise', url: 'https://www.protezionecivile.molise.it/' },
+  { region: 'Piemonte', label: 'ARPA Piemonte Allerte', url: 'https://www.arpa.piemonte.it/rischi_naturali/' },
+  { region: 'Puglia', label: 'Protezione Civile Puglia', url: 'https://protezionecivile.puglia.it/' },
+  { region: 'Sardegna', label: 'Sardegna Protezione Civile', url: 'https://www.sardegnaambiente.it/protezionecivile/' },
+  { region: 'Sicilia', label: 'Protezione Civile Sicilia', url: 'https://www.protezionecivilesicilia.it/' },
+  { region: 'Toscana', label: 'Allerte Meteo Toscana', url: 'https://www.regione.toscana.it/allertameteo' },
+  { region: 'Trentino-Alto Adige', label: 'Protezione Civile Trento / Bolzano', url: 'https://allerte.provincia.tn.it/' },
+  { region: 'Umbria', label: 'Centro Funzionale Umbria', url: 'https://www.cfumbria.it/' },
+  { region: "Valle d'Aosta", label: "Centro Funzionale Valle d'Aosta", url: 'https://cf.regione.vda.it/' },
+  { region: 'Veneto', label: 'Centro Funzionale Veneto', url: 'https://www.regione.veneto.it/web/protezione-civile/cfd' },
+];
+
+function canonicalizeRegionName(input?: string): string {
+  const s = (input || '').trim();
+  if (!s) return 'Italia';
+  const n = normalizeText(s);
+  if (n.includes('abruzz')) return 'Abruzzo';
+  if (n.includes('basilic')) return 'Basilicata';
+  if (n.includes('calabr')) return 'Calabria';
+  if (n.includes('campan')) return 'Campania';
+  if (n.includes('emilia') || n.includes('romagn')) return 'Emilia-Romagna';
+  if (n.includes('friuli') || n.includes('venezia giulia')) return 'Friuli-Venezia Giulia';
+  if (n.includes('lazio')) return 'Lazio';
+  if (n.includes('ligur')) return 'Liguria';
+  if (n.includes('lombard')) return 'Lombardia';
+  if (n.includes('march')) return 'Marche';
+  if (n.includes('molis')) return 'Molise';
+  if (n.includes('piemont') || n.includes('piedmont')) return 'Piemonte';
+  if (n.includes('pugl') || n.includes('apuli')) return 'Puglia';
+  if (n.includes('sardeg') || n.includes('sardin')) return 'Sardegna';
+  if (n.includes('sicil')) return 'Sicilia';
+  if (n.includes('toscan') || n.includes('tuscan')) return 'Toscana';
+  if (
+    n.includes('trentino') ||
+    n.includes('bolzano') ||
+    n.includes('trento') ||
+    n.includes('alto adige') ||
+    n.includes('south tyrol')
+  ) {
+    return 'Trentino-Alto Adige';
+  }
+  if (n.includes('umbri')) return 'Umbria';
+  if (n.includes('aosta') || n.includes('vallee')) return "Valle d'Aosta";
+  if (n.includes('venet')) return 'Veneto';
+  return s;
+}
+
+function normalizeMeteoAlarmRegion(areaDesc: string): string {
+  return canonicalizeRegionName(areaDesc);
+}
+
+const LEVEL_ORDER: Record<AlertLevel, number> = {
+  green: 0,
+  yellow: 1,
+  orange: 2,
+  red: 3,
+};
+
+function normalizeText(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’`-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseDpcLevel(raw?: string): AlertLevel {
+  const s = (raw || '').toLowerCase();
+  if (s.includes('rossa') || s.includes('elevata')) return 'red';
+  if (s.includes('arancione') || s.includes('moderata')) return 'orange';
+  if (s.includes('gialla') || s.includes('ordinaria')) return 'yellow';
+  return 'green';
+}
+
+function cleanDpcLabel(raw?: string, fallbackLevel?: AlertLevel): string {
+  if (!raw || !raw.trim()) {
+    if (fallbackLevel === 'red') return 'Elevata criticità / Allerta rossa';
+    if (fallbackLevel === 'orange') return 'Moderata criticità / Allerta arancione';
+    if (fallbackLevel === 'yellow') return 'Ordinaria criticità / Allerta gialla';
+    return 'Assenza di fenomeni significativi prevedibili';
+  }
+  return raw
+    .replace(/NESSUNA ALLERTA/gi, 'Nessuna allerta')
+    .replace(/ALLERTA GIALLA/gi, 'Allerta gialla')
+    .replace(/ALLERTA ARANCIONE/gi, 'Allerta arancione')
+    .replace(/ALLERTA ROSSA/gi, 'Allerta rossa')
+    .replace(/CRITICITA'/gi, 'criticità')
+    .trim();
+}
+
+function maxLevel(...levels: AlertLevel[]): AlertLevel {
+  return levels.reduce<AlertLevel>(
+    (acc, curr) => (LEVEL_ORDER[curr] > LEVEL_ORDER[acc] ? curr : acc),
+    'green'
+  );
+}
+
+function findRegionalPortal(regionName?: string): RegionalPortal {
+  if (!regionName) {
+    return {
+      region: 'Italia',
+      label: 'Dipartimento della Protezione Civile',
+      url: DPC_NATIONAL_MAP,
+    };
+  }
+  const n = normalizeText(regionName).replace(/\s+/g, '');
+  const found = REGIONAL_PORTALS.find((p) => {
+    const pn = normalizeText(p.region).replace(/\s+/g, '');
+    return pn.includes(n) || n.includes(pn);
+  });
+  return (
+    found ?? {
+      region: regionName,
+      label: 'Dipartimento della Protezione Civile',
+      url: DPC_NATIONAL_MAP,
+    }
+  );
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
+}
+
+function parseBulletinHtmlLines(html?: string): string[] {
+  if (!html) return [];
+  return decodeHtmlEntities(html)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length > 0 && !line.startsWith('Per la giornata di'));
+}
+
+function parseRegionZoneMapFromHtml(html?: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const lines = parseBulletinHtmlLines(html);
+  for (const line of lines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0 || colonIdx > 30) continue;
+    const regionPart = line.slice(0, colonIdx).trim();
+    const zonesPart = line.slice(colonIdx + 1).trim();
+    if (/CRITICITA|ALLERTA/i.test(regionPart)) continue;
+    for (const z of zonesPart.split(',')) {
+      const zn = normalizeText(z);
+      if (zn.length >= 3) {
+        map.set(zn, canonicalizeRegionName(regionPart));
+      }
+    }
+  }
+  return map;
+}
+
+interface ParsedGeoZone {
+  zoneName: string;
+  region: string;
+  overallLevel: AlertLevel;
+  overallLabel: string;
+  idraulico: { level: AlertLevel; label: string };
+  temporali: { level: AlertLevel; label: string };
+  idrogeologico: { level: AlertLevel; label: string };
+  comuni: string[];
+  comuniNormalized: string[];
+  featureIndex: number;
+}
+
+interface CachedBulletin {
+  meta: BulletinMeta;
+  todayZones: ParsedGeoZone[];
+  tomorrowZones: ParsedGeoZone[];
+  todayPaths: MapZonePath[];
+  tomorrowPaths: MapZonePath[];
+  todayFeatures: RawGeoFeature[];
+  tomorrowFeatures: RawGeoFeature[];
+  regionMapCache: Map<string, NationalMapResponse>;
+  allComuni: ItalyComuneItem[];
+  zoneCentroids: Map<string, { lat: number; lon: number }>;
+  comuneToTodayZone: Map<string, ParsedGeoZone>;
+  comuneToTomorrowZone: Map<string, ParsedGeoZone>;
+  comuneRegionGuess: Map<string, string>;
+  fetchedAt: number;
+}
+
+let bulletinCache: CachedBulletin | null = null;
+let bulletinInFlight: Promise<CachedBulletin> | null = null;
+let meteoAlarmCache: { items: MeteoAlarmWarning[]; fetchedAt: number } | null = null;
+let erCache: { data: EmiliaRomagnaAlert | null; fetchedAt: number } | null = null;
+const weatherCache = new Map<string, { data: WeatherPayload; fetchedAt: number }>();
+
+const DPC_TS_CACHE_FILE = '/tmp/allerta_comune_dpc_ts.txt';
+const BULLETIN_TTL_MS = 10 * 60 * 1000;
+const METEOALARM_TTL_MS = 10 * 60 * 1000;
+const ER_TTL_MS = 10 * 60 * 1000;
+const WEATHER_TTL_MS = 5 * 60 * 1000;
+
+async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 10000): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface RawGeoFeature {
+  geometry?: {
+    type?: string;
+    coordinates?: unknown;
+  };
+  properties?: {
+    'Rappresentata nella mappa'?: string;
+    'Per rischio idraulico'?: string;
+    'Per rischio temporali'?: string;
+    'Per rischio idrogeologico'?: string;
+    'Nome zona'?: string;
+    Regione?: string;
+    Comuni?: string[];
+  };
+}
+
+// Web Mercator projection fitted cleanly to Italy bbox inside 600x720 SVG viewBox
+const MAP_W = 600;
+const MAP_H = 720;
+const MAP_PAD = 18;
+const ITALY_MIN_LON = 6.55;
+const ITALY_MAX_LON = 18.6;
+const ITALY_MIN_LAT = 35.42;
+const ITALY_MAX_LAT = 47.18;
+
+function mercY(lat: number): number {
+  const rad = (lat * Math.PI) / 180;
+  return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+}
+
+const MERC_MIN_Y = mercY(ITALY_MIN_LAT);
+const MERC_MAX_Y = mercY(ITALY_MAX_LAT);
+const LON_SPAN = ITALY_MAX_LON - ITALY_MIN_LON;
+const LAT_SPAN = MERC_MAX_Y - MERC_MIN_Y;
+const LON_RAD_SCALE = (Math.PI / 180);
+const MAP_SCALE = Math.min(
+  (MAP_W - MAP_PAD * 2) / (LON_SPAN * LON_RAD_SCALE),
+  (MAP_H - MAP_PAD * 2) / LAT_SPAN
+);
+const MAP_OFFSET_X = (MAP_W - LON_SPAN * LON_RAD_SCALE * MAP_SCALE) / 2;
+const MAP_OFFSET_Y = (MAP_H - LAT_SPAN * MAP_SCALE) / 2;
+
+function projectLonLat(lon: number, lat: number): [number, number] {
+  const x = MAP_OFFSET_X + (lon - ITALY_MIN_LON) * LON_RAD_SCALE * MAP_SCALE;
+  const y = MAP_OFFSET_Y + (MERC_MAX_Y - mercY(lat)) * MAP_SCALE;
+  return [x, y];
+}
+
+function buildRingPath(ring: number[][], minStepPx = 1.4): { d: string; area: number } | null {
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  const pts: Array<[number, number]> = [];
+  let prevX = -9999;
+  let prevY = -9999;
+
+  for (let i = 0; i < ring.length; i++) {
+    const coord = ring[i];
+    if (!coord || typeof coord[0] !== 'number' || typeof coord[1] !== 'number') continue;
+    const [x, y] = projectLonLat(coord[0], coord[1]);
+    if (i === 0 || i === ring.length - 1 || Math.hypot(x - prevX, y - prevY) >= minStepPx) {
+      pts.push([x, y]);
+      prevX = x;
+      prevY = y;
+    }
+  }
+  if (pts.length < 3) return null;
+
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    area2 += x1 * y2 - x2 * y1;
+  }
+  const area = Math.abs(area2) / 2;
+  const d =
+    pts
+      .map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`)
+      .join('') + 'Z';
+  return { d, area };
+}
+
+function buildFeaturePath(geometry?: { type?: string; coordinates?: unknown }): string {
+  if (!geometry?.coordinates || !geometry.type) return '';
+  const polygons: number[][][][] =
+    geometry.type === 'Polygon'
+      ? [geometry.coordinates as number[][][]]
+      : geometry.type === 'MultiPolygon'
+      ? (geometry.coordinates as number[][][][])
+      : [];
+
+  const rings: Array<{ d: string; area: number }> = [];
+  for (const poly of polygons) {
+    if (!Array.isArray(poly)) continue;
+    for (const ring of poly) {
+      const built = buildRingPath(ring, 1.3);
+      if (built) rings.push(built);
+    }
+  }
+  if (rings.length === 0) return '';
+  const maxArea = Math.max(...rings.map((r) => r.area));
+  // Drop tiny noise specks while always preserving at least the main ring and visible islands
+  return rings
+    .filter((r) => r.area >= 0.8 || r.area === maxArea)
+    .map((r) => r.d)
+    .join('');
+}
+
+function computeZoneCentroid(geometry?: { type?: string; coordinates?: unknown }): { lat: number; lon: number } | null {
+  if (!geometry?.coordinates || !geometry.type) return null;
+  let sumLon = 0;
+  let sumLat = 0;
+  let count = 0;
+  const walk = (arr: unknown) => {
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    if (typeof arr[0] === 'number' && typeof arr[1] === 'number') {
+      sumLon += arr[0];
+      sumLat += arr[1];
+      count += 1;
+      return;
+    }
+    for (const child of arr) walk(child);
+  };
+  walk(geometry.coordinates);
+  if (count === 0) return null;
+  return { lat: Number((sumLat / count).toFixed(4)), lon: Number((sumLon / count).toFixed(4)) };
+}
+
+function buildMapPaths(features: RawGeoFeature[], parsedZones: ParsedGeoZone[]): MapZonePath[] {
+  const out: MapZonePath[] = [];
+  const limit = Math.min(features.length, parsedZones.length);
+  for (let i = 0; i < limit; i++) {
+    const z = parsedZones[i];
+    const d = buildFeaturePath(features[i]?.geometry);
+    if (!d) continue;
+    out.push({
+      zoneName: z.zoneName,
+      region: z.region,
+      overallLevel: z.overallLevel,
+      idraulico: z.idraulico.level,
+      temporali: z.temporali.level,
+      idrogeologico: z.idrogeologico.level,
+      comuniCount: z.comuni.length,
+      d,
+    });
+  }
+  // Paint green zones first and alerted zones last so colored borders stay crisp on top
+  out.sort((a, b) => LEVEL_ORDER[a.overallLevel] - LEVEL_ORDER[b.overallLevel]);
+  return out;
+}
+
+function buildRegionalMap(
+  features: RawGeoFeature[],
+  parsedZones: ParsedGeoZone[],
+  targetRegion: string
+): { viewBox: string; zones: MapZonePath[] } {
+  const canonicalTarget = canonicalizeRegionName(targetRegion);
+  const matching: Array<{ feature: RawGeoFeature; zone: ParsedGeoZone }> = [];
+
+  for (let i = 0; i < Math.min(features.length, parsedZones.length); i++) {
+    const z = parsedZones[i];
+    if (canonicalizeRegionName(z.region) === canonicalTarget) {
+      matching.push({ feature: features[i], zone: z });
+    }
+  }
+
+  if (matching.length === 0) {
+    return { viewBox: `0 0 ${MAP_W} ${MAP_H}`, zones: [] };
+  }
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  const walkBounds = (arr: unknown) => {
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    if (typeof arr[0] === 'number' && typeof arr[1] === 'number') {
+      if (arr[0] < minLon) minLon = arr[0];
+      if (arr[0] > maxLon) maxLon = arr[0];
+      if (arr[1] < minLat) minLat = arr[1];
+      if (arr[1] > maxLat) maxLat = arr[1];
+      return;
+    }
+    for (const child of arr) walkBounds(child);
+  };
+  for (const m of matching) {
+    if (m.feature.geometry?.coordinates) walkBounds(m.feature.geometry.coordinates);
+  }
+  if (!Number.isFinite(minLon) || !Number.isFinite(minLat)) {
+    return { viewBox: `0 0 ${MAP_W} ${MAP_H}`, zones: [] };
+  }
+
+  const rW = 440;
+  const rH = 380;
+  const rPad = 24;
+  const yMin = mercY(minLat);
+  const yMax = mercY(maxLat);
+  const lonSpan = Math.max(0.05, maxLon - minLon);
+  // yMin/yMax are Web Mercator radians (~0.017 rad per degree at 45°N), not degrees
+  const latSpan = Math.max(0.001, yMax - yMin);
+  const scale = Math.min(
+    (rW - rPad * 2) / (lonSpan * LON_RAD_SCALE),
+    (rH - rPad * 2) / latSpan
+  );
+  const offX = (rW - lonSpan * LON_RAD_SCALE * scale) / 2;
+  const offY = (rH - latSpan * scale) / 2;
+
+  const projectLocal = (lon: number, lat: number): [number, number] => [
+    offX + (lon - minLon) * LON_RAD_SCALE * scale,
+    offY + (yMax - mercY(lat)) * scale,
+  ];
+
+  const buildLocalRing = (ring: number[][]): { d: string; area: number } | null => {
+    if (!Array.isArray(ring) || ring.length < 3) return null;
+    const pts: Array<[number, number]> = [];
+    let px = -9999;
+    let py = -9999;
+    for (let i = 0; i < ring.length; i++) {
+      const c = ring[i];
+      if (!c || typeof c[0] !== 'number' || typeof c[1] !== 'number') continue;
+      const [x, y] = projectLocal(c[0], c[1]);
+      if (i === 0 || i === ring.length - 1 || Math.hypot(x - px, y - py) >= 1.1) {
+        pts.push([x, y]);
+        px = x;
+        py = y;
+      }
+    }
+    if (pts.length < 3) return null;
+    let area2 = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      area2 += x1 * y2 - x2 * y1;
+    }
+    return {
+      d: pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join('') + 'Z',
+      area: Math.abs(area2) / 2,
+    };
+  };
+
+  const zones: MapZonePath[] = [];
+  for (const m of matching) {
+    const g = m.feature.geometry;
+    if (!g?.coordinates || !g.type) continue;
+    const polys: number[][][][] =
+      g.type === 'Polygon'
+        ? [g.coordinates as number[][][]]
+        : g.type === 'MultiPolygon'
+        ? (g.coordinates as number[][][][])
+        : [];
+    const rings: Array<{ d: string; area: number }> = [];
+    for (const poly of polys) {
+      if (!Array.isArray(poly)) continue;
+      for (const ring of poly) {
+        const b = buildLocalRing(ring);
+        if (b) rings.push(b);
+      }
+    }
+    if (rings.length === 0) continue;
+    const maxArea = Math.max(...rings.map((r) => r.area));
+    const d = rings
+      .filter((r) => r.area >= 0.7 || r.area === maxArea)
+      .map((r) => r.d)
+      .join('');
+    zones.push({
+      zoneName: m.zone.zoneName,
+      region: m.zone.region,
+      overallLevel: m.zone.overallLevel,
+      idraulico: m.zone.idraulico.level,
+      temporali: m.zone.temporali.level,
+      idrogeologico: m.zone.idrogeologico.level,
+      comuniCount: m.zone.comuni.length,
+      d,
+    });
+  }
+
+  zones.sort((a, b) => LEVEL_ORDER[a.overallLevel] - LEVEL_ORDER[b.overallLevel]);
+  return { viewBox: `0 0 ${rW} ${rH}`, zones };
+}
+
+function guessRegionFromZoneName(zoneName: string, htmlRegionMap: Map<string, string>): string {
+  const zn = normalizeText(zoneName);
+  if (htmlRegionMap.has(zn)) return canonicalizeRegionName(htmlRegionMap.get(zn)!);
+  if (/^basi-/i.test(zoneName)) return 'Basilicata';
+  if (/^marc-/i.test(zoneName)) return 'Marche';
+  // Disambiguate cross-region keywords before broader regional regexes
+  if (/aosta|dora\s*baltea|cervino|monte\s*bianco|cogne|valsavarenche|rh[eê]mes|valgrisenche|valdigne|dorsale\s+settentrionale/i.test(zoneName)) return "Valle d'Aosta";
+  if (/friul|isonzo|isont|carso|carnia|julie|fvg|udine|gorizia|tagliamento\s+e\s+del\s+torre|livenza\s+e\s+del\s+lemene/i.test(zoneName)) return 'Friuli-Venezia Giulia';
+  if (/trent|bolzan|alto\s*adige|isarco|val\s*venosta|pusteria/i.test(zoneName)) return 'Trentino-Alto Adige';
+  if (/molis|biferno|trigno|frentani|^litoranea$|alto\s*volturno\s*-\s*medio\s*sangro/i.test(zoneName)) return 'Molise';
+  if (/venet|adige|brenta|piave|livenza|tagliamento|po\s*e\s*brondolo|alto\s*piave|basso\s*piave|dolomiti|feltrino|cismon|euganei|berici|bacchiglione/i.test(zoneName)) return 'Veneto';
+  if (/campan|vesuv|cilento|volturno|sarno|picentini|sele|partenio|irpin|tanagro/i.test(zoneName)) return 'Campania';
+  if (/bologn|moden|reggian|parmen|piacentin|ferrar|ravenn|romagnol|forli|cesen|emilian/i.test(zoneName)) return 'Emilia-Romagna';
+  if (/calabr|jonico|jionico|tirrenic[oa]\s*(sett|centro|mer)/i.test(zoneName)) return 'Calabria';
+  if (/sicil|simeto|etn|peloritan|ible|messin|palerm|catan|siracus|trapan|eolie|egadi|ustica|pantelleria|pelagie|versante\s+(ionico|tirrenico)|sud-occidentale|sud-orientale|centro-meridionale|centro-settentrionale|nord-occidentale|nord-orientale/i.test(zoneName)) return 'Sicilia';
+  if (/lombard|milanes|comasc|brescian|bergamas|mantovan|paves|valtellin|lario|orobi|ticin|adda|valchiavenna|iseo|verbano|garda|nodo\s*idraulico|varesin|valcamonica|laghi\s+e\s+prealpi|alta\s+pianura\s+orientale|bassa\s+pianura|^pianura\s+centrale$/i.test(zoneName)) return 'Lombardia';
+  if (/piemont|toce|sesia|tanaro|bormida|scrivia|stura|belbo|dora\s*riparia|pianura\s*sett|pianura\s*to|orco|lanzo|sangone|susa|chisone|pellice|cuneese/i.test(zoneName)) return 'Piemonte';
+  if (/ligur|bacini\s+liguri|bacini\s*marittimi/i.test(zoneName)) return 'Liguria';
+  if (/toscan|arno|serchio|magra|ombrone|bisenzio|sieve|valdelsa|etruria|fiora|albegna|valdichian|valtiberina|casentin|mugell|lunigian|versili|garfagnan|elba|arcipelag|^reno$|^isole$/i.test(zoneName)) return 'Toscana';
+  if (/umbri|chiascio|topino|nestore|narni|orviet|nera\s*-\s*corno|chiani|^alto\s*tevere$|^medio\s*tevere$/i.test(zoneName)) return 'Umbria';
+  if (/laz[io]|tevere|aniene|liri|bacini\s*costieri\s*(nord|sud)|roma|rieti/i.test(zoneName)) return 'Lazio';
+  if (/pugl|gargano|tavoliere|salento|bradanic|basso\s*fortore|ofanto|murgia|lato\s+e\s+del\s+lenne|sub-appennino\s+dauno/i.test(zoneName)) return 'Puglia';
+  if (/sardeg|campidan|gallur|logudor|iglesient|montevecchi|tirso|flumendosa/i.test(zoneName)) return 'Sardegna';
+  if (/abruzz|tordino|vomano|pescara|marsica|peligna|sangro|atern|fucino/i.test(zoneName)) return 'Abruzzo';
+  if (/basilic|sinni|agri|basento|bradano|cavone/i.test(zoneName)) return 'Basilicata';
+  if (/march|tronto|metauro|esino|potenza|chienti|tenna|ascoli/i.test(zoneName)) return 'Marche';
+  return 'Italia';
+}
+
+function parseGeoZones(features: RawGeoFeature[], htmlRegionMap: Map<string, string>): ParsedGeoZone[] {
+  return features
+    .map((f, idx) => {
+      const p = f.properties || {};
+      const rawName = (p['Nome zona'] || 'Zona di allerta').trim();
+      const zoneName = rawName
+        .replace(/d\?Aosta/gi, "d'Aosta")
+        .replace(/d\?Ayas/gi, "d'Ayas")
+        .replace(/\s*,\s*/g, ', ')
+        .replace(/\s+/g, ' ');
+      const rawOverall = p['Rappresentata nella mappa'];
+      const rawIdr = p['Per rischio idraulico'];
+      const rawTemp = p['Per rischio temporali'];
+      const rawIdro = p['Per rischio idrogeologico'];
+
+      const idrLevel = parseDpcLevel(rawIdr);
+      const tempLevel = parseDpcLevel(rawTemp);
+      const idroLevel = parseDpcLevel(rawIdro);
+      const overallLevel = maxLevel(parseDpcLevel(rawOverall), idrLevel, tempLevel, idroLevel);
+
+      const comuni = Array.isArray(p.Comuni) ? p.Comuni.map((c) => String(c).trim()).filter(Boolean) : [];
+      const region = p.Regione
+        ? canonicalizeRegionName(String(p.Regione))
+        : guessRegionFromZoneName(zoneName, htmlRegionMap);
+
+      return {
+        zoneName,
+        region,
+        overallLevel,
+        overallLabel: cleanDpcLabel(rawOverall, overallLevel),
+        idraulico: { level: idrLevel, label: cleanDpcLabel(rawIdr, idrLevel) },
+        temporali: { level: tempLevel, label: cleanDpcLabel(rawTemp, tempLevel) },
+        idrogeologico: { level: idroLevel, label: cleanDpcLabel(rawIdro, idroLevel) },
+        comuni,
+        comuniNormalized: comuni.map((c) => normalizeText(c)),
+        featureIndex: idx,
+      };
+    })
+    .filter((z) => z.zoneName.length > 0);
+}
+
+function readSavedTimestamp(): string | null {
+  try {
+    if (fs.existsSync(DPC_TS_CACHE_FILE)) {
+      const saved = fs.readFileSync(DPC_TS_CACHE_FILE, 'utf8').trim();
+      if (/^\d{8}_\d{4}$/.test(saved)) return saved;
+    }
+  } catch {
+    // Ignore disk cache errors
+  }
+  return null;
+}
+
+function saveTimestamp(ts: string): void {
+  try {
+    fs.writeFileSync(DPC_TS_CACHE_FILE, ts, 'utf8');
+  } catch {
+    // Ignore disk cache errors
+  }
+}
+
+async function getLatestBulletinTimestamp(): Promise<string> {
+  // 1. Primary source: official DPC web portal (no GitHub API rate limit)
+  try {
+    const pageRes = await fetchWithTimeout(
+      DPC_NATIONAL_MAP,
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      10000
+    );
+    if (pageRes.ok) {
+      const html = await pageRes.text();
+      const matches = html.match(/\b(20\d{6}_\d{4})\b/g);
+      if (matches && matches.length > 0) {
+        const latest = Array.from(new Set(matches)).sort().pop()!;
+        saveTimestamp(latest);
+        return latest;
+      }
+    }
+  } catch {
+    // Continue to fallback
+  }
+
+  // 2. Fallback: GitHub API
+  try {
+    const commitsRes = await fetchWithTimeout(
+      `https://api.github.com/repos/${DPC_REPO}/commits?per_page=1`,
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      8000
+    );
+    if (!commitsRes.ok) {
+      throw new Error(`GitHub API HTTP ${commitsRes.status}`);
+    }
+    const commits = (await commitsRes.json()) as Array<{ sha?: string }>;
+    const latestSha = commits[0]?.sha;
+    if (!latestSha) throw new Error('Nessun commit DPC disponibile');
+
+    const commitRes = await fetchWithTimeout(
+      `https://api.github.com/repos/${DPC_REPO}/commits/${latestSha}`,
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      8000
+    );
+    if (!commitRes.ok) {
+      throw new Error(`GitHub Commit API HTTP ${commitRes.status}`);
+    }
+    const detail = (await commitRes.json()) as { files?: Array<{ filename?: string }> };
+    for (const f of detail.files || []) {
+      const match = (f.filename || '').match(/(\d{8}_\d{4})/);
+      if (match?.[1]) {
+        saveTimestamp(match[1]);
+        return match[1];
+      }
+    }
+  } catch (err) {
+    const fallbackTs = bulletinCache?.meta.timestamp || readSavedTimestamp();
+    if (fallbackTs) return fallbackTs;
+    throw err;
+  }
+
+  const fallbackTs = bulletinCache?.meta.timestamp || readSavedTimestamp();
+  if (fallbackTs) return fallbackTs;
+  throw new Error('Timestamp bollettino non trovato');
+}
+
+async function fetchDpcBulletinInternal(): Promise<CachedBulletin> {
+  const ts = await getLatestBulletinTimestamp();
+  // Skip re-downloading large GeoJSON files when the bulletin timestamp has not changed
+  if (bulletinCache && bulletinCache.meta.timestamp === ts) {
+    bulletinCache.fetchedAt = Date.now();
+    return bulletinCache;
+  }
+
+  const [metaRes, todayGeoRes, tomorrowGeoRes] = await Promise.all([
+    fetchWithTimeout(`${DPC_RAW_BASE}/files/${ts}.json`, undefined, 10000),
+    fetchWithTimeout(`${DPC_RAW_BASE}/files/geojson/${ts}_today.json`, undefined, 12000),
+    fetchWithTimeout(`${DPC_RAW_BASE}/files/geojson/${ts}_tomorrow.json`, undefined, 12000),
+  ]);
+
+  if (!metaRes.ok || !todayGeoRes.ok || !tomorrowGeoRes.ok) {
+    throw new Error('Errore nel download dei file GeoJSON DPC');
+  }
+
+    const rawMeta = (await metaRes.json()) as {
+      date?: string;
+      name?: string;
+      today?: { html_descrition?: string; attachment?: Array<Record<string, string>> };
+      tomorrow?: { html_descrition?: string; attachment?: Array<Record<string, string>> };
+    };
+    const todayGeo = (await todayGeoRes.json()) as { features?: RawGeoFeature[] };
+    const tomorrowGeo = (await tomorrowGeoRes.json()) as { features?: RawGeoFeature[] };
+
+    const todayHtmlMap = parseRegionZoneMapFromHtml(rawMeta.today?.html_descrition);
+    const tomorrowHtmlMap = parseRegionZoneMapFromHtml(rawMeta.tomorrow?.html_descrition);
+
+    const todayZones = parseGeoZones(todayGeo.features || [], todayHtmlMap);
+    const tomorrowZones = parseGeoZones(tomorrowGeo.features || [], tomorrowHtmlMap);
+    const todayPaths = buildMapPaths(todayGeo.features || [], todayZones);
+    const tomorrowPaths = buildMapPaths(tomorrowGeo.features || [], tomorrowZones);
+
+    const zoneCentroids = new Map<string, { lat: number; lon: number }>();
+    const rawTodayFeatures = todayGeo.features || [];
+    for (let i = 0; i < Math.min(rawTodayFeatures.length, todayZones.length); i++) {
+      const c = computeZoneCentroid(rawTodayFeatures[i]?.geometry);
+      if (c) zoneCentroids.set(normalizeText(todayZones[i].zoneName), c);
+    }
+
+    const comuneSeen = new Map<string, ItalyComuneItem>();
+    for (const z of todayZones) {
+      for (const cName of z.comuni) {
+        const clean = cName.trim();
+        if (!clean) continue;
+        // Dedupe per (name, region) so homonymous municipalities in different regions stay selectable
+        const key = `${normalizeText(clean)}|${canonicalizeRegionName(z.region)}`;
+        if (!comuneSeen.has(key)) {
+          comuneSeen.set(key, {
+            name: clean,
+            region: z.region,
+            dpcZone: z.zoneName,
+          });
+        }
+      }
+    }
+    const allComuni = Array.from(comuneSeen.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, 'it')
+    );
+
+    const comuneToTodayZone = new Map<string, ParsedGeoZone>();
+    const comuneToTomorrowZone = new Map<string, ParsedGeoZone>();
+    const comuneRegionGuess = new Map<string, string>();
+
+    for (const z of todayZones) {
+      for (const cn of z.comuniNormalized) {
+        if (!comuneToTodayZone.has(cn)) {
+          comuneToTodayZone.set(cn, z);
+          if (z.region !== 'Italia') comuneRegionGuess.set(cn, z.region);
+        } else if (LEVEL_ORDER[z.overallLevel] > LEVEL_ORDER[comuneToTodayZone.get(cn)!.overallLevel]) {
+          comuneToTodayZone.set(cn, z);
+        }
+      }
+    }
+
+    for (const z of tomorrowZones) {
+      for (const cn of z.comuniNormalized) {
+        if (!comuneToTomorrowZone.has(cn)) {
+          comuneToTomorrowZone.set(cn, z);
+          if (!comuneRegionGuess.has(cn) && z.region !== 'Italia') {
+            comuneRegionGuess.set(cn, z.region);
+          }
+        } else if (LEVEL_ORDER[z.overallLevel] > LEVEL_ORDER[comuneToTomorrowZone.get(cn)!.overallLevel]) {
+          comuneToTomorrowZone.set(cn, z);
+        }
+      }
+    }
+
+    const todayPdf = rawMeta.today?.attachment?.find((a) => a.pdf)?.pdf;
+    const tomorrowPdf = rawMeta.tomorrow?.attachment?.find((a) => a.pdf)?.pdf;
+
+    const meta: BulletinMeta = {
+      timestamp: ts,
+      name: rawMeta.name || `Bollettino Protezione Civile (${ts})`,
+      publishedAt: rawMeta.date || new Date().toISOString(),
+      todaySummary: parseBulletinHtmlLines(rawMeta.today?.html_descrition),
+      tomorrowSummary: parseBulletinHtmlLines(rawMeta.tomorrow?.html_descrition),
+      attachments: {
+        todayPdf,
+        tomorrowPdf,
+        nationalMapUrl: DPC_NATIONAL_MAP,
+      },
+      mapTodayUrl: `/api/alerts/map/today?ts=${encodeURIComponent(ts)}`,
+      mapTomorrowUrl: `/api/alerts/map/tomorrow?ts=${encodeURIComponent(ts)}`,
+      sourceUrl: DPC_NATIONAL_MAP,
+    };
+
+    bulletinCache = {
+      meta,
+      todayZones,
+      tomorrowZones,
+      todayPaths,
+      tomorrowPaths,
+      todayFeatures: todayGeo.features || [],
+      tomorrowFeatures: tomorrowGeo.features || [],
+      regionMapCache: new Map<string, NationalMapResponse>(),
+      allComuni,
+      zoneCentroids,
+      comuneToTodayZone,
+      comuneToTomorrowZone,
+      comuneRegionGuess,
+      fetchedAt: Date.now(),
+    };
+    return bulletinCache;
+}
+
+async function loadDpcBulletin(forceRefresh = false): Promise<CachedBulletin> {
+  if (!forceRefresh && bulletinCache && Date.now() - bulletinCache.fetchedAt < BULLETIN_TTL_MS) {
+    return bulletinCache;
+  }
+  if (bulletinInFlight) {
+    return bulletinInFlight;
+  }
+  bulletinInFlight = fetchDpcBulletinInternal()
+    .catch((err) => {
+      if (bulletinCache) {
+        return bulletinCache;
+      }
+      throw err;
+    })
+    .finally(() => {
+      bulletinInFlight = null;
+    });
+  return bulletinInFlight;
+}
+
+function extractXmlTag(block: string, tag: string): string {
+  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i');
+  const m = block.match(regex);
+  if (!m?.[1]) return '';
+  return decodeHtmlEntities(m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim());
+}
+
+function parseMeteoAlarmLevel(event: string, severity: string): AlertLevel {
+  const e = event.toLowerCase();
+  const s = severity.toLowerCase();
+  if (e.includes('red') || s.includes('extreme')) return 'red';
+  if (e.includes('orange') || s.includes('severe')) return 'orange';
+  if (e.includes('yellow') || s.includes('moderate')) return 'yellow';
+  return 'green';
+}
+
+function translateMeteoAlarmEvent(event: string): string {
+  const e = event.toLowerCase();
+  if (e.includes('rain')) return 'Pioggia intensa';
+  if (e.includes('thunderstorm')) return 'Temporali';
+  if (e.includes('wind')) return 'Vento forte';
+  if (e.includes('snow') || e.includes('ice')) return 'Neve o ghiaccio';
+  if (e.includes('fog')) return 'Nebbia fitta';
+  if (e.includes('coast')) return 'Mareggiate / evento costiero';
+  if (e.includes('high temperature') || e.includes('heat')) return 'Temperature elevate';
+  if (e.includes('low temperature') || e.includes('cold')) return 'Temperature rigide';
+  if (e.includes('flood')) return 'Rischio piene / allagamenti';
+  if (e.includes('avalanche')) return 'Valanghe';
+  if (e.includes('forest fire') || e.includes('fire')) return 'Rischio incendi';
+  return event;
+}
+
+async function loadMeteoAlarmWarnings(): Promise<MeteoAlarmWarning[]> {
+  if (meteoAlarmCache && Date.now() - meteoAlarmCache.fetchedAt < METEOALARM_TTL_MS) {
+    return meteoAlarmCache.items;
+  }
+
+  try {
+    const res = await fetchWithTimeout(METEOALARM_FEED, undefined, 9000);
+    if (!res.ok) throw new Error(`MeteoAlarm HTTP ${res.status}`);
+    const xml = await res.text();
+    const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+    const now = Date.now();
+    const items: MeteoAlarmWarning[] = [];
+
+    for (const entry of entries) {
+      const emmaMatch = entry.match(/<valueName>EMMA_ID<\/valueName>\s*<value>([^<]+)<\/value>/i);
+      const emmaId = emmaMatch?.[1]?.trim() || '';
+      const areaDesc = extractXmlTag(entry, 'cap:areaDesc');
+      const event = extractXmlTag(entry, 'cap:event');
+      const severity = extractXmlTag(entry, 'cap:severity');
+      const onset = extractXmlTag(entry, 'cap:onset') || extractXmlTag(entry, 'cap:effective');
+      const expires = extractXmlTag(entry, 'cap:expires');
+      const identifier = extractXmlTag(entry, 'cap:identifier');
+      const summary = extractXmlTag(entry, 'summary');
+
+      if (!event || !expires) continue;
+      if (new Date(expires).getTime() < now) continue;
+
+      const level = parseMeteoAlarmLevel(event, severity);
+      if (level === 'green') continue;
+
+      const region = normalizeMeteoAlarmRegion(areaDesc);
+      const linkMatch = entry.match(/<link[^>]+rel="alternate"[^>]+href="([^"]+)"/i) ||
+        entry.match(/<link[^>]+href="(https:\/\/meteoalarm\.org[^"]*)"/i);
+
+      items.push({
+        id: identifier || `${emmaId}-${event}-${onset}`,
+        region,
+        emmaId,
+        event,
+        eventIt: translateMeteoAlarmEvent(event),
+        level,
+        severity,
+        onset,
+        expires,
+        description: summary || `${translateMeteoAlarmEvent(event)} segnalato per ${region}.`,
+        link: linkMatch?.[1] || 'https://meteoalarm.org',
+      });
+    }
+
+    items.sort((a, b) => LEVEL_ORDER[b.level] - LEVEL_ORDER[a.level]);
+    meteoAlarmCache = { items, fetchedAt: Date.now() };
+    return items;
+  } catch {
+    return meteoAlarmCache?.items ?? [];
+  }
+}
+
+function normalizeErLevel(raw: unknown): AlertLevel {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'red' || s === 'rossa') return 'red';
+  if (s === 'orange' || s === 'arancione') return 'orange';
+  if (s === 'yellow' || s === 'gialla') return 'yellow';
+  return 'green';
+}
+
+async function loadEmiliaRomagnaAlert(): Promise<EmiliaRomagnaAlert | null> {
+  if (erCache && Date.now() - erCache.fetchedAt < ER_TTL_MS) {
+    return erCache.data;
+  }
+
+  try {
+    const res = await fetchWithTimeout(ER_ALERT_API, undefined, 7000);
+    if (!res.ok) throw new Error(`ER HTTP ${res.status}`);
+    const raw = (await res.json()) as {
+      dataEmissione?: string;
+      titolo?: string;
+      link?: string;
+      G1?: Record<string, unknown>;
+      G2?: Record<string, unknown>;
+    };
+
+    const extractLevels = (obj?: Record<string, unknown>): Record<string, AlertLevel> => {
+      const out: Record<string, AlertLevel> = {};
+      if (!obj) return out;
+      const keyLabels: Record<string, string> = {
+        idraulica: 'Idraulica',
+        idrogeologica: 'Idrogeologica',
+        temporali: 'Temporali',
+        vento: 'Vento',
+        neve: 'Neve',
+        ghiaccio_pioggia_gela: 'Ghiaccio',
+        mareggiate: 'Mareggiate',
+        stato_mare: 'Stato mare',
+        temperature_estreme: 'Temperature estreme',
+      };
+      for (const [k, label] of Object.entries(keyLabels)) {
+        if (obj[k] !== undefined && obj[k] !== null) {
+          out[label] = normalizeErLevel(obj[k]);
+        }
+      }
+      return out;
+    };
+
+    const data: EmiliaRomagnaAlert = {
+      issuedAt: raw.dataEmissione || '',
+      title: raw.titolo || 'Bollettino Emilia-Romagna',
+      pdfUrl: raw.link ? `https://allertameteo.regione.emilia-romagna.it${raw.link}` : null,
+      todayLevels: extractLevels(raw.G1),
+      tomorrowLevels: extractLevels(raw.G2),
+      portalUrl: 'https://allertameteo.regione.emilia-romagna.it/',
+    };
+
+    erCache = { data, fetchedAt: Date.now() };
+    return data;
+  } catch {
+    return erCache?.data ?? null;
+  }
+}
+
+function wmoToItalian(code: number): string {
+  switch (code) {
+    case 0: return 'Cielo sereno';
+    case 1: return 'Prevalentemente sereno';
+    case 2: return 'Parzialmente nuvoloso';
+    case 3: return 'Nuvoloso';
+    case 45:
+    case 48: return 'Nebbia';
+    case 51:
+    case 53:
+    case 55: return 'Pioviggine';
+    case 56:
+    case 57: return 'Pioviggine gelata';
+    case 61: return 'Pioggia debole';
+    case 63: return 'Pioggia moderata';
+    case 65: return 'Pioggia intensa';
+    case 66:
+    case 67: return 'Pioggia gelata';
+    case 71: return 'Neve debole';
+    case 73: return 'Neve moderata';
+    case 75: return 'Neve intensa';
+    case 77: return 'Granuli di neve';
+    case 80: return 'Rovesci deboli';
+    case 81: return 'Rovesci moderati';
+    case 82: return 'Rovesci forti';
+    case 85:
+    case 86: return 'Rovesci di neve';
+    case 95: return 'Temporale';
+    case 96:
+    case 99: return 'Temporale con grandine';
+    default: return 'Variabile';
+  }
+}
+
+const WEEKDAY_SHORT = ['Dom', 'Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'];
+
+async function loadWeather(lat: number, lon: number): Promise<WeatherPayload | null> {
+  const key = `${lat.toFixed(2)}_${lon.toFixed(2)}`;
+  const cached = weatherCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < WEATHER_TTL_MS) {
+    return cached.data;
+  }
+
+  try {
+    const params = new URLSearchParams({
+      latitude: String(lat),
+      longitude: String(lon),
+      timezone: 'Europe/Rome',
+      forecast_days: '7',
+      current:
+        'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m',
+      hourly: 'temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day',
+      daily:
+        'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max',
+    });
+
+    const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, undefined, 9000);
+    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+
+    const raw = (await res.json()) as {
+      current: {
+        time: string;
+        temperature_2m: number;
+        relative_humidity_2m: number;
+        apparent_temperature: number;
+        is_day: number;
+        precipitation: number;
+        weather_code: number;
+        cloud_cover: number;
+        surface_pressure: number;
+        wind_speed_10m: number;
+        wind_direction_10m: number;
+        wind_gusts_10m: number;
+      };
+      hourly: {
+        time: string[];
+        temperature_2m: number[];
+        precipitation_probability: number[];
+        precipitation: number[];
+        weather_code: number[];
+        wind_speed_10m: number[];
+        is_day: number[];
+      };
+      daily: {
+        time: string[];
+        weather_code: number[];
+        temperature_2m_max: number[];
+        temperature_2m_min: number[];
+        sunrise: string[];
+        sunset: string[];
+        uv_index_max: number[];
+        precipitation_sum: number[];
+        precipitation_probability_max: number[];
+        wind_speed_10m_max: number[];
+      };
+    };
+
+    const current: CurrentWeather = {
+      temperature: Math.round(raw.current.temperature_2m),
+      apparentTemperature: Math.round(raw.current.apparent_temperature),
+      humidity: Math.round(raw.current.relative_humidity_2m),
+      windSpeed: Math.round(raw.current.wind_speed_10m),
+      windGusts: Math.round(raw.current.wind_gusts_10m),
+      windDirection: Math.round(raw.current.wind_direction_10m),
+      precipitation: Number((raw.current.precipitation || 0).toFixed(1)),
+      weatherCode: raw.current.weather_code,
+      conditionLabel: wmoToItalian(raw.current.weather_code),
+      isDay: raw.current.is_day === 1,
+      pressure: Math.round(raw.current.surface_pressure),
+      cloudCover: Math.round(raw.current.cloud_cover),
+      time: raw.current.time,
+    };
+
+    // Start hourly forecast from current hour
+    const currentHourPrefix = raw.current.time.slice(0, 13);
+    let startIdx = raw.hourly.time.findIndex((t) => t.startsWith(currentHourPrefix));
+    if (startIdx < 0) startIdx = 0;
+
+    const hourly: HourlyForecastItem[] = raw.hourly.time
+      .slice(startIdx, startIdx + 24)
+      .map((t, offset) => {
+        const idx = startIdx + offset;
+        const hh = t.slice(11, 16);
+        return {
+          time: t,
+          hourLabel: offset === 0 ? 'Ora' : hh,
+          temperature: Math.round(raw.hourly.temperature_2m[idx]),
+          precipitationProbability: Math.round(raw.hourly.precipitation_probability[idx] || 0),
+          precipitation: Number((raw.hourly.precipitation[idx] || 0).toFixed(1)),
+          weatherCode: raw.hourly.weather_code[idx],
+          conditionLabel: wmoToItalian(raw.hourly.weather_code[idx]),
+          windSpeed: Math.round(raw.hourly.wind_speed_10m[idx] || 0),
+          isDay: raw.hourly.is_day[idx] === 1,
+        };
+      });
+
+    const daily: DailyForecastItem[] = raw.daily.time.map((dateStr, idx) => {
+      const [y, m, d] = dateStr.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      const dayLabel = idx === 0 ? 'Oggi' : idx === 1 ? 'Domani' : `${WEEKDAY_SHORT[dt.getDay()]} ${d}`;
+      return {
+        date: dateStr,
+        dayLabel,
+        weatherCode: raw.daily.weather_code[idx],
+        conditionLabel: wmoToItalian(raw.daily.weather_code[idx]),
+        tempMax: Math.round(raw.daily.temperature_2m_max[idx]),
+        tempMin: Math.round(raw.daily.temperature_2m_min[idx]),
+        precipitationSum: Number((raw.daily.precipitation_sum[idx] || 0).toFixed(1)),
+        precipitationProbabilityMax: Math.round(raw.daily.precipitation_probability_max[idx] || 0),
+        windSpeedMax: Math.round(raw.daily.wind_speed_10m_max[idx] || 0),
+        uvIndexMax: Number((raw.daily.uv_index_max[idx] || 0).toFixed(1)),
+        sunrise: (raw.daily.sunrise[idx] || '').slice(11, 16),
+        sunset: (raw.daily.sunset[idx] || '').slice(11, 16),
+      };
+    });
+
+    const payload: WeatherPayload = {
+      current,
+      hourly,
+      daily,
+      fetchedAt: new Date().toISOString(),
+    };
+    weatherCache.set(key, { data: payload, fetchedAt: Date.now() });
+    return payload;
+  } catch {
+    return cached?.data ?? null;
+  }
+}
+
+function toZoneRisks(zone: ParsedGeoZone | undefined): DpcZoneRisks | null {
+  if (!zone) return null;
+  return {
+    zoneName: zone.zoneName,
+    overallLevel: zone.overallLevel,
+    overallLabel: zone.overallLabel,
+    idraulico: zone.idraulico,
+    temporali: zone.temporali,
+    idrogeologico: zone.idrogeologico,
+    comuniCount: zone.comuni.length,
+    regionGuess: zone.region,
+  };
+}
+
+function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const intersect =
+      yi > lat !== yj > lat &&
+      lon < ((xj - xi) * (lat - yi)) / (yj - yi || 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInGeometry(
+  lon: number,
+  lat: number,
+  geometry?: { type?: string; coordinates?: unknown }
+): boolean {
+  if (!geometry?.coordinates || !geometry.type) return false;
+  const polys: number[][][][] =
+    geometry.type === 'Polygon'
+      ? [geometry.coordinates as number[][][]]
+      : geometry.type === 'MultiPolygon'
+      ? (geometry.coordinates as number[][][][])
+      : [];
+  for (const poly of polys) {
+    if (!Array.isArray(poly) || poly.length === 0) continue;
+    if (!pointInRing(lon, lat, poly[0])) continue;
+    let inHole = false;
+    for (let h = 1; h < poly.length; h++) {
+      if (pointInRing(lon, lat, poly[h])) {
+        inHole = true;
+        break;
+      }
+    }
+    if (!inHole) return true;
+  }
+  return false;
+}
+
+function findZoneForMunicipality(
+  comuneName: string,
+  lookup: Map<string, ParsedGeoZone>,
+  allZones: ParsedGeoZone[],
+  preferredRegion?: string,
+  coords?: { lat: number; lon: number },
+  features?: RawGeoFeature[]
+): ParsedGeoZone | undefined {
+  const norm = normalizeText(comuneName);
+  const cleaned = norm.replace(/^comune di\s+/, '').trim();
+  const canonicalPref =
+    preferredRegion && preferredRegion !== 'Italia'
+      ? canonicalizeRegionName(preferredRegion)
+      : '';
+
+  const pickBest = (candidates: ParsedGeoZone[]): ParsedGeoZone => {
+    candidates.sort((a, b) => {
+      // 1. Highest alert level first (safety first)
+      const lvDiff = LEVEL_ORDER[b.overallLevel] - LEVEL_ORDER[a.overallLevel];
+      if (lvDiff !== 0) return lvDiff;
+      // 2. If coordinates & polygons are provided, prefer the zone containing the municipality center
+      if (coords && features) {
+        const aIn = pointInGeometry(coords.lon, coords.lat, features[a.featureIndex]?.geometry) ? 1 : 0;
+        const bIn = pointInGeometry(coords.lon, coords.lat, features[b.featureIndex]?.geometry) ? 1 : 0;
+        if (aIn !== bIn) return bIn - aIn;
+      }
+      // 3. Prefer a zone whose name explicitly includes the municipality (e.g. "Bacini di Roma" for Roma)
+      const aNamed = cleaned.length >= 4 && normalizeText(a.zoneName).includes(cleaned) ? 1 : 0;
+      const bNamed = cleaned.length >= 4 && normalizeText(b.zoneName).includes(cleaned) ? 1 : 0;
+      if (aNamed !== bNamed) return bNamed - aNamed;
+      // 4. Otherwise the most specific zone (fewest municipalities)
+      return a.comuni.length - b.comuni.length;
+    });
+    return candidates[0];
+  };
+
+  // 1. Prefer exact municipality match inside the selected region (handles homonyms like San Teodoro, Castro, Livo)
+  if (canonicalPref && canonicalPref !== 'Italia') {
+    const regionMatches = allZones.filter(
+      (z) =>
+        canonicalizeRegionName(z.region) === canonicalPref &&
+        z.comuniNormalized.some((cn) => cn === cleaned)
+    );
+    if (regionMatches.length > 0) return pickBest(regionMatches);
+
+    const regionPrefixMatches = allZones.filter(
+      (z) =>
+        canonicalizeRegionName(z.region) === canonicalPref &&
+        z.comuniNormalized.some((cn) => cn.startsWith(`${cleaned} `))
+    );
+    if (regionPrefixMatches.length > 0) return pickBest(regionPrefixMatches);
+  }
+
+  // 2. Fallback global exact lookup
+  if (lookup.has(norm)) return lookup.get(norm);
+  if (lookup.has(cleaned)) return lookup.get(cleaned);
+
+  for (const z of allZones) {
+    if (z.comuniNormalized.some((cn) => cn === cleaned || cn.startsWith(`${cleaned} `))) {
+      return z;
+    }
+  }
+  return undefined;
+}
+
+const app = express();
+app.use(express.json());
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({ ok: true, time: new Date().toISOString() });
+});
+
+app.get('/api/comuni/search', async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) {
+    res.json({ results: [] });
+    return;
+  }
+
+  try {
+    const params = new URLSearchParams({
+      name: q,
+      count: '12',
+      language: 'it',
+      countryCode: 'IT',
+      format: 'json',
+    });
+
+    const [geoRes, bulletin] = await Promise.all([
+      fetchWithTimeout(`https://geocoding-api.open-meteo.com/v1/search?${params.toString()}`, undefined, 7000),
+      loadDpcBulletin().catch(() => null),
+    ]);
+
+    if (!geoRes.ok) {
+      res.status(502).json({ error: 'Servizio ricerca comuni temporaneamente non disponibile.' });
+      return;
+    }
+
+    const data = (await geoRes.json()) as {
+      results?: Array<{
+        name: string;
+        admin1?: string;
+        admin2?: string;
+        latitude: number;
+        longitude: number;
+        elevation?: number;
+        population?: number;
+      }>;
+    };
+
+    const seen = new Set<string>();
+    const results: SearchMunicipalityResult[] = [];
+
+    for (const item of data.results || []) {
+      const province = (item.admin2 || '')
+        .replace(/^Città Metropolitana di\s+/i, '')
+        .replace(/^Provincia (di|del|della|dello|dell')\s+/i, '')
+        .trim();
+      const region = canonicalizeRegionName(item.admin1 || 'Italia');
+      const dedupeKey = `${normalizeText(item.name)}-${normalizeText(province || region)}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const matchedZone = bulletin
+        ? findZoneForMunicipality(item.name, bulletin.comuneToTodayZone, bulletin.todayZones, region)
+        : undefined;
+
+      results.push({
+        name: item.name,
+        province,
+        region: region !== 'Italia' ? region : matchedZone?.region || 'Italia',
+        lat: item.latitude,
+        lon: item.longitude,
+        elevation: item.elevation !== undefined ? Math.round(item.elevation) : undefined,
+        population: item.population,
+        dpcZone: matchedZone?.zoneName,
+      });
+    }
+
+    res.json({ results: results.slice(0, 10) });
+  } catch {
+    res.status(500).json({ error: 'Errore durante la ricerca del comune.' });
+  }
+});
+
+app.get('/api/comuni/all', async (_req: Request, res: Response) => {
+  try {
+    const bulletin = await loadDpcBulletin();
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json({
+      total: bulletin.allComuni.length,
+      timestamp: bulletin.meta.timestamp,
+      comuni: bulletin.allComuni,
+    });
+  } catch (err) {
+    console.error('Errore /api/comuni/all:', err);
+    res.status(502).json({ error: 'Impossibile caricare la lista completa dei comuni italiani.' });
+  }
+});
+
+app.get('/api/comuni/resolve', async (req: Request, res: Response) => {
+  const name = String(req.query.name || '').trim();
+  const region = String(req.query.region || '').trim();
+  const dpcZone = String(req.query.dpcZone || '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Nome comune mancante.' });
+    return;
+  }
+
+  try {
+    const normName = normalizeText(name);
+    const normReg = normalizeText(region).replace(/\s+/g, '');
+
+    // 1. Try Open-Meteo Geocoding first (exact & fast, returns elevation + province)
+    const params = new URLSearchParams({
+      name,
+      count: '10',
+      language: 'it',
+      countryCode: 'IT',
+      format: 'json',
+    });
+    const geoRes = await fetchWithTimeout(
+      `https://geocoding-api.open-meteo.com/v1/search?${params.toString()}`,
+      undefined,
+      6000
+    ).catch(() => null);
+
+    if (geoRes?.ok) {
+      const data = (await geoRes.json()) as {
+        results?: Array<{
+          name: string;
+          admin1?: string;
+          admin2?: string;
+          latitude: number;
+          longitude: number;
+          elevation?: number;
+        }>;
+      };
+      const items = data.results || [];
+      const exactMatch =
+        items.find(
+          (i) =>
+            normalizeText(i.name) === normName &&
+            normReg &&
+            normReg !== 'italia' &&
+            normalizeText(i.admin1 || '').replace(/\s+/g, '').includes(normReg)
+        ) ||
+        items.find((i) => normalizeText(i.name) === normName) ||
+        items.find(
+          (i) =>
+            normReg &&
+            normReg !== 'italia' &&
+            normalizeText(i.admin1 || '').replace(/\s+/g, '').includes(normReg)
+        ) ||
+        items[0];
+
+      if (exactMatch) {
+        const province = (exactMatch.admin2 || '')
+          .replace(/^Città Metropolitana di\s+/i, '')
+          .replace(/^Provincia (di|del|della|dello|dell')\s+/i, '')
+          .trim();
+        res.json({
+          municipality: {
+            name,
+            province,
+            region: region && region !== 'Italia' ? region : exactMatch.admin1 || 'Italia',
+            lat: exactMatch.latitude,
+            lon: exactMatch.longitude,
+            elevation: exactMatch.elevation !== undefined ? Math.round(exactMatch.elevation) : undefined,
+            dpcZone: dpcZone || undefined,
+          },
+        });
+        return;
+      }
+    }
+
+    // 2. Fallback: Nominatim structured Italian municipality lookup
+    const nomQuery = region && region !== 'Italia' ? `${name}, ${region}, Italia` : `${name}, Italia`;
+    const nomRes = await fetchWithTimeout(
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=it&q=${encodeURIComponent(nomQuery)}`,
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0 (civic weather alert app)' } },
+      6000
+    ).catch(() => null);
+
+    if (nomRes?.ok) {
+      const arr = (await nomRes.json()) as Array<{ lat?: string; lon?: string }>;
+      const lat = Number(arr[0]?.lat);
+      const lon = Number(arr[0]?.lon);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        res.json({
+          municipality: {
+            name,
+            province: '',
+            region: region || 'Italia',
+            lat,
+            lon,
+            dpcZone: dpcZone || undefined,
+          },
+        });
+        return;
+      }
+    }
+
+    // 3. Final guaranteed fallback: official DPC zone polygon centroid
+    const bulletin = await loadDpcBulletin().catch(() => null);
+    const centroid =
+      bulletin && dpcZone ? bulletin.zoneCentroids.get(normalizeText(dpcZone)) : null;
+    if (centroid) {
+      res.json({
+        municipality: {
+          name,
+          province: '',
+          region: region || 'Italia',
+          lat: centroid.lat,
+          lon: centroid.lon,
+          dpcZone: dpcZone || undefined,
+        },
+      });
+      return;
+    }
+
+    res.status(404).json({ error: 'Coordinate non trovate per questo comune.' });
+  } catch {
+    res.status(500).json({ error: 'Errore nella risoluzione delle coordinate del comune.' });
+  }
+});
+
+app.get('/api/comuni/reverse', async (req: Request, res: Response) => {
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    res.status(400).json({ error: 'Coordinate non valide.' });
+    return;
+  }
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}&accept-language=it&zoom=10`;
+    const r = await fetchWithTimeout(
+      url,
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0 (civic weather alert app)' } },
+      7000
+    );
+    if (!r.ok) {
+      res.status(502).json({ error: 'Impossibile determinare il comune dalle coordinate.' });
+      return;
+    }
+    const d = (await r.json()) as {
+      address?: {
+        city?: string;
+        town?: string;
+        village?: string;
+        municipality?: string;
+        county?: string;
+        state?: string;
+      };
+    };
+    const a = d.address || {};
+    const name = a.municipality || a.city || a.town || a.village || '';
+    if (!name) {
+      res.status(404).json({ error: 'Comune non individuato in questa posizione.' });
+      return;
+    }
+    res.json({
+      municipality: {
+        name,
+        province: (a.county || '').replace(/^Provincia di\s+/i, '').trim(),
+        region: a.state || 'Italia',
+        lat,
+        lon,
+      },
+    });
+  } catch {
+    res.status(500).json({ error: 'Errore nella geolocalizzazione inversa.' });
+  }
+});
+
+app.get('/api/alerts/comune', async (req: Request, res: Response) => {
+  const name = String(req.query.name || '').trim();
+  const region = String(req.query.region || '').trim();
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  const force = req.query.refresh === '1';
+
+  if (!name || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+    res.status(400).json({ error: 'Parametri comune mancanti (name, lat, lon).' });
+    return;
+  }
+
+  try {
+    const isEmiliaRomagna = normalizeText(region).includes('emilia');
+
+    const [bulletin, meteoAlarmAll, weather, erData] = await Promise.all([
+      loadDpcBulletin(force),
+      loadMeteoAlarmWarnings(),
+      loadWeather(lat, lon),
+      isEmiliaRomagna ? loadEmiliaRomagnaAlert() : Promise.resolve(null),
+    ]);
+
+    const todayZone = findZoneForMunicipality(
+      name,
+      bulletin.comuneToTodayZone,
+      bulletin.todayZones,
+      region,
+      { lat, lon },
+      bulletin.todayFeatures
+    );
+    const tomorrowZone = findZoneForMunicipality(
+      name,
+      bulletin.comuneToTomorrowZone,
+      bulletin.tomorrowZones,
+      region,
+      { lat, lon },
+      bulletin.tomorrowFeatures
+    );
+
+    const effectiveRegion =
+      region && region !== 'Italia'
+        ? canonicalizeRegionName(region)
+        : canonicalizeRegionName(todayZone?.region || tomorrowZone?.region || 'Italia');
+    const normRegion = normalizeText(effectiveRegion).replace(/\s+/g, '');
+
+    const meteoAlarmWarnings = meteoAlarmAll.filter((w) => {
+      const wr = normalizeText(w.region).replace(/\s+/g, '');
+      return wr === normRegion || wr.includes(normRegion) || normRegion.includes(wr);
+    });
+
+    const erMaxToday = erData
+      ? maxLevel(...Object.values(erData.todayLevels))
+      : 'green';
+    const erMaxTomorrow = erData
+      ? maxLevel(...Object.values(erData.tomorrowLevels))
+      : 'green';
+
+    // Only official Protezione Civile bulletins (DPC / regional PC) determine alert levels;
+    // MeteoAlarm warnings remain informational only (e.g. yellow wind is not a DPC alert).
+    const highestLevelToday = maxLevel(
+      todayZone?.overallLevel || 'green',
+      erMaxToday
+    );
+    const highestLevelTomorrow = maxLevel(
+      tomorrowZone?.overallLevel || 'green',
+      erMaxTomorrow
+    );
+
+    const response: MunicipalityStatusResponse = {
+      municipality: {
+        name,
+        region: effectiveRegion,
+        lat,
+        lon,
+      },
+      bulletin: bulletin.meta,
+      dpcToday: toZoneRisks(todayZone),
+      dpcTomorrow: toZoneRisks(tomorrowZone),
+      meteoAlarmWarnings,
+      regionalPortal: findRegionalPortal(effectiveRegion),
+      emiliaRomagna: erData,
+      weather,
+      highestLevelToday,
+      highestLevelTomorrow,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    res.json(response);
+  } catch (err) {
+    console.error('Errore /api/alerts/comune:', err);
+    res.status(502).json({ error: 'Impossibile recuperare i bollettini ufficiali di Protezione Civile.' });
+  }
+});
+
+app.get('/api/alerts/national', async (req: Request, res: Response) => {
+  const force = req.query.refresh === '1';
+  try {
+    const [bulletin, meteoAlarmWarnings] = await Promise.all([
+      loadDpcBulletin(force),
+      loadMeteoAlarmWarnings(),
+    ]);
+
+    const formatZones = (zones: ParsedGeoZone[]): NationalZoneAlert[] =>
+      zones
+        .filter((z) => z.overallLevel !== 'green')
+        .sort((a, b) => LEVEL_ORDER[b.overallLevel] - LEVEL_ORDER[a.overallLevel] || a.region.localeCompare(b.region))
+        .map((z) => ({
+          zoneName: z.zoneName,
+          region: z.region,
+          overallLevel: z.overallLevel,
+          overallLabel: z.overallLabel,
+          idraulico: z.idraulico.level,
+          temporali: z.temporali.level,
+          idrogeologico: z.idrogeologico.level,
+          comuniSample: z.comuni.slice(0, 6),
+          comuniCount: z.comuni.length,
+        }));
+
+    const countLevels = (zones: ParsedGeoZone[]): Record<AlertLevel, number> => {
+      const counts: Record<AlertLevel, number> = { green: 0, yellow: 0, orange: 0, red: 0 };
+      for (const z of zones) counts[z.overallLevel] += 1;
+      return counts;
+    };
+
+    const payload: NationalAlertsResponse = {
+      bulletin: bulletin.meta,
+      todayAlerts: formatZones(bulletin.todayZones),
+      tomorrowAlerts: formatZones(bulletin.tomorrowZones),
+      meteoAlarmWarnings,
+      stats: {
+        todayCounts: countLevels(bulletin.todayZones),
+        tomorrowCounts: countLevels(bulletin.tomorrowZones),
+        totalZones: bulletin.todayZones.length,
+      },
+      regionalPortals: REGIONAL_PORTALS,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    res.json(payload);
+  } catch (err) {
+    console.error('Errore /api/alerts/national:', err);
+    res.status(502).json({ error: 'Impossibile caricare il riepilogo nazionale della Protezione Civile.' });
+  }
+});
+
+app.get('/api/alerts/map-vector/:day', async (req: Request, res: Response) => {
+  const day: 'today' | 'tomorrow' = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
+  try {
+    const bulletin = await loadDpcBulletin();
+    const payload: NationalMapResponse = {
+      timestamp: bulletin.meta.timestamp,
+      name: bulletin.meta.name,
+      day,
+      viewBox: `0 0 ${MAP_W} ${MAP_H}`,
+      zones: day === 'tomorrow' ? bulletin.tomorrowPaths : bulletin.todayPaths,
+    };
+    res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+    res.json(payload);
+  } catch (err) {
+    console.error('Errore /api/alerts/map-vector:', err);
+    res.status(502).json({ error: 'Impossibile generare la mappa vettoriale DPC.' });
+  }
+});
+
+app.get('/api/alerts/region-map/:day', async (req: Request, res: Response) => {
+  const day: 'today' | 'tomorrow' = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
+  const region = String(req.query.region || '').trim();
+  if (!region) {
+    res.status(400).json({ error: 'Parametro region mancante.' });
+    return;
+  }
+
+  try {
+    const bulletin = await loadDpcBulletin();
+    const canonicalRegion = canonicalizeRegionName(region);
+    const cacheKey = `${day}|${normalizeText(canonicalRegion)}`;
+    const cached = bulletin.regionMapCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+      res.json(cached);
+      return;
+    }
+
+    const built = buildRegionalMap(
+      day === 'tomorrow' ? bulletin.tomorrowFeatures : bulletin.todayFeatures,
+      day === 'tomorrow' ? bulletin.tomorrowZones : bulletin.todayZones,
+      canonicalRegion
+    );
+
+    const payload: NationalMapResponse = {
+      timestamp: bulletin.meta.timestamp,
+      name: `${canonicalRegion} · ${bulletin.meta.name}`,
+      day,
+      viewBox: built.viewBox,
+      zones: built.zones,
+    };
+
+    bulletin.regionMapCache.set(cacheKey, payload);
+    res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+    res.json(payload);
+  } catch (err) {
+    console.error('Errore /api/alerts/region-map:', err);
+    res.status(502).json({ error: 'Impossibile generare la mappa regionale DPC.' });
+  }
+});
+
+app.get('/api/alerts/map/:day', async (req: Request, res: Response) => {
+  const day = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
+  try {
+    const bulletin = await loadDpcBulletin();
+    const suffix = day === 'tomorrow' ? 'domani' : 'oggi';
+    const url = `${DPC_RAW_BASE}/files/preview/${bulletin.meta.timestamp}_${suffix}.png`;
+    const imgRes = await fetchWithTimeout(url, undefined, 10000);
+    if (!imgRes.ok) {
+      res.status(404).send('Mappa non disponibile');
+      return;
+    }
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=600');
+    res.send(buf);
+  } catch {
+    res.status(502).send('Errore caricamento mappa DPC');
+  }
+});
+
+// ---------------- REGIONAL LIVE SENSORS (OMIRL Liguria, ARPA Lombardia, Meteotrentino) ----------------
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+const SENSOR_CATEGORY_LABELS: Record<SensorCategory, string> = {
+  rain: 'Pioggia',
+  river: 'Idrometri',
+  temp: 'Temperatura',
+  wind: 'Vento',
+  pressure: 'Pressione',
+  snow: 'Neve',
+  humidity: 'Umidità',
+};
+
+interface RawOmirlStation {
+  name?: string;
+  municipality?: string;
+  shortCode?: string;
+  lat?: number;
+  lon?: number;
+  alt?: number;
+  value?: number;
+  increment?: number;
+  refDate?: string;
+}
+
+let omirlCache: { items: Omit<RegionalSensorReading, 'distanceKm'>[]; updatedAt: string; fetchedAt: number } | null = null;
+let omirlLastFailAt = 0;
+const OMIRL_TTL_MS = 3 * 60 * 1000;
+const OMIRL_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
+const OMIRL_CACHE_FILE = '/tmp/allerta_comune_omirl.json';
+
+function readOmirlDiskCache(): typeof omirlCache {
+  try {
+    if (fs.existsSync(OMIRL_CACHE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(OMIRL_CACHE_FILE, 'utf8')) as typeof omirlCache;
+      if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0 && parsed.updatedAt) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore disk cache errors
+  }
+  return null;
+}
+
+function saveOmirlDiskCache(cache: NonNullable<typeof omirlCache>): void {
+  try {
+    fs.writeFileSync(OMIRL_CACHE_FILE, JSON.stringify(cache), 'utf8');
+  } catch {
+    // Ignore disk cache errors
+  }
+}
+
+async function loadOmirlLiguria(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  if (!omirlCache) {
+    omirlCache = readOmirlDiskCache();
+  }
+
+  const cacheExpired = !omirlCache || Date.now() - omirlCache.fetchedAt >= OMIRL_TTL_MS;
+  const inCooldown = omirlLastFailAt > 0 && Date.now() - omirlLastFailAt < OMIRL_FAIL_COOLDOWN_MS;
+
+  if (cacheExpired && !inCooldown) {
+    const specs: Array<{ code: string; category: SensorCategory; unit: string }> = [
+      { code: 'Pluvio', category: 'rain', unit: 'mm' },
+      { code: 'Idro', category: 'river', unit: 'm' },
+      { code: 'Termo', category: 'temp', unit: '°C' },
+      { code: 'Vento', category: 'wind', unit: 'km/h' },
+      { code: 'Press', category: 'pressure', unit: 'hPa' },
+      { code: 'Neve', category: 'snow', unit: 'cm' },
+    ];
+
+    const results = await Promise.all(
+      specs.map(async (spec) => {
+        try {
+          const r = await fetchWithTimeout(
+            `https://omirl.regione.liguria.it/Omirl/rest/stations/${spec.code}`,
+            { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+            3500
+          );
+          if (!r.ok) return [];
+          const list = (await r.json()) as RawOmirlStation[];
+          if (!Array.isArray(list)) return [];
+          return list
+            .filter(
+              (s) =>
+                typeof s.lat === 'number' &&
+                typeof s.lon === 'number' &&
+                typeof s.value === 'number' &&
+                Number.isFinite(s.value) &&
+                s.name
+            )
+            .map((s): Omit<RegionalSensorReading, 'distanceKm'> => ({
+              id: `omirl-${spec.code}-${s.shortCode || s.name}`,
+              name: String(s.name).trim(),
+              municipality: String(s.municipality || '').trim(),
+              category: spec.category,
+              categoryLabel: SENSOR_CATEGORY_LABELS[spec.category],
+              value: Number(s.value!.toFixed(spec.category === 'river' ? 2 : 1)),
+              unit: spec.unit,
+              directionDeg:
+                spec.category === 'wind' && typeof s.increment === 'number' && s.increment >= 0
+                  ? Math.round(s.increment)
+                  : undefined,
+              altitude: typeof s.alt === 'number' && Number.isFinite(s.alt) ? Math.round(s.alt) : undefined,
+              lat: s.lat!,
+              lon: s.lon!,
+              refDate: s.refDate || new Date().toISOString(),
+            }));
+        } catch {
+          return [];
+        }
+      })
+    );
+
+    const merged = results.flat();
+    if (merged.length > 0) {
+      const latestRef = merged
+        .map((m) => m.refDate)
+        .filter(Boolean)
+        .sort()
+        .pop();
+      omirlCache = {
+        items: merged,
+        updatedAt: latestRef || new Date().toISOString(),
+        fetchedAt: Date.now(),
+      };
+      omirlLastFailAt = 0;
+      saveOmirlDiskCache(omirlCache);
+    } else {
+      omirlLastFailAt = Date.now();
+    }
+  }
+
+  if (!omirlCache) {
+    const meteo3rFallback = await loadMeteo3RRegion(
+      'LIG',
+      'Liguria',
+      'ARPAL Liguria · Meteo 3R (OMIRL)',
+      'https://omirl.regione.liguria.it/',
+      lat,
+      lon
+    );
+    if (meteo3rFallback) {
+      return meteo3rFallback;
+    }
+    return {
+      supported: false,
+      region: 'Liguria',
+      networkName: 'OMIRL · ARPAL Liguria',
+      portalUrl: 'https://omirl.regione.liguria.it/',
+      updatedAt: new Date().toISOString(),
+      categories: [],
+      sensors: [],
+      supportedRegions: OFFICIAL_SENSOR_REGIONS,
+      note: 'La rete OMIRL ARPAL Liguria è momentaneamente non raggiungibile. Puoi consultare i sensori direttamente sul portale ufficiale qui sotto.',
+    };
+  }
+
+  // Pick nearest readings across every category so every tab has rich local data
+  const withDist: RegionalSensorReading[] = omirlCache.items.map((item) => ({
+    ...item,
+    distanceKm: Number(haversineKm(lat, lon, item.lat, item.lon).toFixed(1)),
+  }));
+
+  const categoriesOrder: SensorCategory[] = ['rain', 'river', 'temp', 'wind', 'pressure', 'snow'];
+  const picked: RegionalSensorReading[] = [];
+  const categories: Array<{ id: SensorCategory; label: string; count: number }> = [];
+
+  for (const cat of categoriesOrder) {
+    const group = withDist
+      .filter((s) => s.category === cat)
+      .sort((a, b) => a.distanceKm - b.distanceKm)
+      .slice(0, 12);
+    if (group.length > 0) {
+      categories.push({ id: cat, label: SENSOR_CATEGORY_LABELS[cat], count: group.length });
+      picked.push(...group);
+    }
+  }
+  picked.sort((a, b) => a.distanceKm - b.distanceKm);
+
+  return {
+    supported: true,
+    region: 'Liguria',
+    networkName: 'OMIRL · ARPAL Liguria',
+    portalUrl: 'https://omirl.regione.liguria.it/',
+    updatedAt: omirlCache.updatedAt,
+    categories,
+    sensors: picked,
+  };
+}
+
+interface RawLombardiaStation {
+  idsensore?: string;
+  tipologia?: string;
+  unit_dimisura?: string;
+  nomestazione?: string;
+  quota?: string;
+  provincia?: string;
+  lat?: string;
+  lng?: string;
+  storico?: string;
+}
+
+interface LombStationNorm {
+  id: string;
+  name: string;
+  province: string;
+  category: SensorCategory;
+  unit: string;
+  convertWind: boolean;
+  altitude?: number;
+  lat: number;
+  lon: number;
+}
+
+let lombStationsCache: { items: LombStationNorm[]; fetchedAt: number } | null = null;
+const LOMB_STATIONS_TTL_MS = 6 * 60 * 60 * 1000;
+
+function mapLombardiaType(raw?: string): { category: SensorCategory; unit: string; convertWind: boolean } | null {
+  const s = (raw || '').toLowerCase();
+  if (s.includes('precipitaz')) return { category: 'rain', unit: 'mm', convertWind: false };
+  if (s.includes('idrometric')) return { category: 'river', unit: 'cm', convertWind: false };
+  if (s.includes('temperatura')) return { category: 'temp', unit: '°C', convertWind: false };
+  if (s.includes('velocità vento') || s.includes('velocita vento')) {
+    return { category: 'wind', unit: 'km/h', convertWind: true };
+  }
+  if (s.includes('umidità') || s.includes('umidita')) return { category: 'humidity', unit: '%', convertWind: false };
+  if (s.includes('neve')) return { category: 'snow', unit: 'cm', convertWind: false };
+  return null;
+}
+
+async function loadArpaLombardia(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  if (!lombStationsCache || Date.now() - lombStationsCache.fetchedAt >= LOMB_STATIONS_TTL_MS) {
+    const r = await fetchWithTimeout(
+      'https://www.dati.lombardia.it/resource/nf78-nj6b.json?$where=storico=%27N%27&$limit=2000',
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      10000
+    );
+    if (!r.ok) throw new Error('ARPA Lombardia registry unavailable');
+    const raw = (await r.json()) as RawLombardiaStation[];
+    const parsed: LombStationNorm[] = [];
+    for (const s of raw) {
+      const meta = mapLombardiaType(s.tipologia);
+      const sLat = Number(s.lat);
+      const sLon = Number(s.lng);
+      if (!meta || !s.idsensore || !s.nomestazione || !Number.isFinite(sLat) || !Number.isFinite(sLon)) {
+        continue;
+      }
+      const alt = Number(s.quota);
+      parsed.push({
+        id: s.idsensore,
+        name: s.nomestazione.trim(),
+        province: s.provincia || '',
+        category: meta.category,
+        unit: meta.unit,
+        convertWind: meta.convertWind,
+        altitude: Number.isFinite(alt) ? Math.round(alt) : undefined,
+        lat: sLat,
+        lon: sLon,
+      });
+    }
+    lombStationsCache = { items: parsed, fetchedAt: Date.now() };
+  }
+
+  const categoriesOrder: SensorCategory[] = ['rain', 'river', 'temp', 'wind', 'humidity', 'snow'];
+  const nearestById = new Map<string, LombStationNorm & { distanceKm: number }>();
+
+  for (const cat of categoriesOrder) {
+    const group = lombStationsCache.items
+      .filter((s) => s.category === cat)
+      .map((s) => ({ ...s, distanceKm: Number(haversineKm(lat, lon, s.lat, s.lon).toFixed(1)) }))
+      .sort((a, b) => a.distanceKm - b.distanceKm)
+      .slice(0, 6);
+    for (const g of group) nearestById.set(g.id, g);
+  }
+
+  const ids = Array.from(nearestById.keys());
+  if (ids.length === 0) {
+    return {
+      supported: false,
+      region: 'Lombardia',
+      networkName: 'ARPA Lombardia',
+      portalUrl: 'https://www.arpalombardia.it/',
+      updatedAt: new Date().toISOString(),
+      categories: [],
+      sensors: [],
+    };
+  }
+
+  const inClause = ids.map((id) => `'${id.replace(/[^0-9]/g, '')}'`).join(',');
+  const where = `idsensore in (${inClause}) AND stato='VA'`;
+  const valsRes = await fetchWithTimeout(
+    `https://www.dati.lombardia.it/resource/647i-nhxk.json?$where=${encodeURIComponent(where)}&$order=data%20DESC&$limit=350`,
+    { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+    10000
+  );
+  if (!valsRes.ok) throw new Error('ARPA Lombardia values unavailable');
+  const vals = (await valsRes.json()) as Array<{ idsensore?: string; data?: string; valore?: string }>;
+
+  const latestBySensor = new Map<string, { value: number; refDate: string }>();
+  for (const v of vals) {
+    const id = v.idsensore;
+    const num = Number(v.valore);
+    if (!id || !Number.isFinite(num) || num <= -900 || latestBySensor.has(id)) continue;
+    latestBySensor.set(id, { value: num, refDate: v.data || '' });
+  }
+
+  const sensors: RegionalSensorReading[] = [];
+  for (const [id, st] of nearestById.entries()) {
+    const latest = latestBySensor.get(id);
+    if (!latest) continue;
+    const finalValue = st.convertWind ? latest.value * 3.6 : latest.value;
+    sensors.push({
+      id: `lomb-${id}`,
+      name: st.name,
+      municipality: st.province ? `Prov. ${st.province}` : 'Lombardia',
+      category: st.category,
+      categoryLabel: SENSOR_CATEGORY_LABELS[st.category],
+      value: Number(finalValue.toFixed(st.category === 'river' ? 1 : 1)),
+      unit: st.unit,
+      altitude: st.altitude,
+      lat: st.lat,
+      lon: st.lon,
+      distanceKm: st.distanceKm,
+      refDate: latest.refDate || new Date().toISOString(),
+    });
+  }
+  sensors.sort((a, b) => a.distanceKm - b.distanceKm);
+
+  const categories: Array<{ id: SensorCategory; label: string; count: number }> = [];
+  for (const cat of categoriesOrder) {
+    const count = sensors.filter((s) => s.category === cat).length;
+    if (count > 0) categories.push({ id: cat, label: SENSOR_CATEGORY_LABELS[cat], count });
+  }
+
+  const latestDate = sensors.map((s) => s.refDate).filter(Boolean).sort().pop();
+
+  return {
+    supported: true,
+    region: 'Lombardia',
+    networkName: 'ARPA Lombardia · Open Data',
+    portalUrl: 'https://www.arpalombardia.it/temi-ambientali/meteo-e-clima/form-dati-meteo/',
+    updatedAt: latestDate || new Date().toISOString(),
+    categories,
+    sensors,
+  };
+}
+
+const OFFICIAL_SENSOR_REGIONS = [
+  'Liguria',
+  'Lombardia',
+  'Piemonte',
+  "Valle d'Aosta",
+  'Emilia-Romagna',
+  'Friuli-Venezia Giulia',
+  'Trentino-Alto Adige',
+];
+
+// --- Meteo 3R (ARPA Piemonte / ARPAL Liguria / Centro Funzionale VdA) ---
+
+interface RawMeteo3RAnagrafica {
+  IDRETE?: string;
+  CODSTAZ?: string;
+  IDRETE_CODSTAZ?: string;
+  DENOMINAZIONE?: string;
+  COMUNE?: string;
+  QUOTA?: number | string | null;
+  CORSO_ACQUA?: string;
+  SOGLIA_PRE?: string | number | null;
+  SOGLIA_GUARDIA?: string | number | null;
+  SOGLIA_PERICOLO?: string | number | null;
+  LAT?: number;
+  LON?: number;
+}
+
+interface RawMeteo3RFeature {
+  type?: string;
+  properties?: {
+    IDRETE_CODSTAZ?: string;
+    T?: string | number | null;
+    P_3H?: string | number | null;
+    VV?: string | number | null;
+    DD?: string | number | null;
+    HS?: string | number | null;
+    I?: string | number | null;
+  };
+  geometry?: {
+    type?: string;
+    coordinates?: Array<string | number>;
+  };
+}
+
+let meteo3rAnagCache: { byCode: Map<string, RawMeteo3RAnagrafica>; fetchedAt: number } | null = null;
+let meteo3rGeoCache: { features: RawMeteo3RFeature[]; updatedAt: string; fetchedAt: number } | null = null;
+const METEO3R_ANAG_TTL_MS = 6 * 60 * 60 * 1000;
+const METEO3R_GEO_TTL_MS = 3 * 60 * 1000;
+
+function parseMeteo3RNum(v: string | number | null | undefined): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function loadMeteo3RRegion(
+  prefix: 'LIG' | 'VDA',
+  regionLabel: string,
+  networkName: string,
+  portalUrl: string,
+  lat: number,
+  lon: number
+): Promise<RegionalSensorsResponse | null> {
+  try {
+    const needAnag = !meteo3rAnagCache || Date.now() - meteo3rAnagCache.fetchedAt >= METEO3R_ANAG_TTL_MS;
+    const needGeo = !meteo3rGeoCache || Date.now() - meteo3rGeoCache.fetchedAt >= METEO3R_GEO_TTL_MS;
+
+    const tasks: Promise<void>[] = [];
+    if (needAnag) {
+      tasks.push(
+        (async () => {
+          const r = await fetchWithTimeout(
+            'https://staticm3r.arpa.piemonte.it/meteo3r_production/misure/misureAnagrafica.json',
+            { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+            10000
+          );
+          if (!r.ok) return;
+          const list = (await r.json()) as RawMeteo3RAnagrafica[];
+          if (!Array.isArray(list)) return;
+          const byCode = new Map<string, RawMeteo3RAnagrafica>();
+          for (const st of list) {
+            if (st?.IDRETE_CODSTAZ) byCode.set(st.IDRETE_CODSTAZ, st);
+          }
+          if (byCode.size > 0) {
+            meteo3rAnagCache = { byCode, fetchedAt: Date.now() };
+          }
+        })()
+      );
+    }
+    if (needGeo) {
+      tasks.push(
+        (async () => {
+          const r = await fetchWithTimeout(
+            'https://staticm3r.arpa.piemonte.it/meteo3r_production/mappe/misure.geojson',
+            { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+            10000
+          );
+          if (!r.ok) return;
+          const lastMod = r.headers.get('last-modified');
+          const parsedMod = lastMod ? new Date(lastMod) : null;
+          const updatedAt =
+            parsedMod && !Number.isNaN(parsedMod.getTime())
+              ? parsedMod.toISOString()
+              : new Date().toISOString();
+          const geo = (await r.json()) as { features?: RawMeteo3RFeature[] };
+          if (Array.isArray(geo.features) && geo.features.length > 0) {
+            meteo3rGeoCache = { features: geo.features, updatedAt, fetchedAt: Date.now() };
+          }
+        })()
+      );
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+  } catch {
+    // Use existing cache if available
+  }
+
+  if (!meteo3rGeoCache) return null;
+
+  const keyPrefix = `${prefix}_`;
+  const items: Array<Omit<RegionalSensorReading, 'distanceKm'>> = [];
+  const refDate = meteo3rGeoCache.updatedAt;
+
+  for (const feat of meteo3rGeoCache.features) {
+    const props = feat.properties;
+    const code = props?.IDRETE_CODSTAZ;
+    if (!code || !code.startsWith(keyPrefix)) continue;
+
+    const coords = feat.geometry?.coordinates;
+    const stLon = parseMeteo3RNum(coords?.[0]);
+    const stLat = parseMeteo3RNum(coords?.[1]);
+    if (stLat === null || stLon === null) continue;
+
+    const anag = meteo3rAnagCache?.byCode.get(code);
+    const rawName = String(anag?.DENOMINAZIONE || code.replace(keyPrefix, '')).trim();
+    const municipality = String(anag?.COMUNE || regionLabel).trim();
+    const quotaNum = parseMeteo3RNum(anag?.QUOTA);
+    const altitude = quotaNum !== null ? Math.round(quotaNum) : undefined;
+    const corsoAcqua = String(anag?.CORSO_ACQUA || '').trim();
+
+    const base = {
+      name: rawName,
+      municipality,
+      altitude,
+      lat: stLat,
+      lon: stLon,
+      refDate,
+    };
+
+    const p3h = parseMeteo3RNum(props.P_3H);
+    if (p3h !== null && p3h >= 0) {
+      items.push({
+        ...base,
+        id: `m3r-${code}-rain`,
+        category: 'rain',
+        categoryLabel: 'Pioggia (3h)',
+        value: Number(p3h.toFixed(1)),
+        unit: 'mm',
+      });
+    }
+
+    const river = parseMeteo3RNum(props.I);
+    if (river !== null) {
+      const thresholds = buildOrderedThresholds([
+        anag?.SOGLIA_PRE,
+        anag?.SOGLIA_GUARDIA,
+        anag?.SOGLIA_PERICOLO,
+      ]);
+      const tState = computeThresholdState(river, thresholds);
+      items.push({
+        ...base,
+        id: `m3r-${code}-river`,
+        name: corsoAcqua && !rawName.toLowerCase().includes(corsoAcqua.toLowerCase())
+          ? `${rawName} · ${corsoAcqua}`
+          : rawName,
+        category: 'river',
+        categoryLabel: SENSOR_CATEGORY_LABELS.river,
+        value: Number(river.toFixed(2)),
+        unit: 'm',
+        ...tState,
+      });
+    }
+
+    const temp = parseMeteo3RNum(props.T);
+    if (temp !== null) {
+      items.push({
+        ...base,
+        id: `m3r-${code}-temp`,
+        category: 'temp',
+        categoryLabel: SENSOR_CATEGORY_LABELS.temp,
+        value: Number(temp.toFixed(1)),
+        unit: '°C',
+      });
+    }
+
+    const wind = parseMeteo3RNum(props.VV);
+    if (wind !== null && wind >= 0) {
+      const dir = parseMeteo3RNum(props.DD);
+      items.push({
+        ...base,
+        id: `m3r-${code}-wind`,
+        category: 'wind',
+        categoryLabel: SENSOR_CATEGORY_LABELS.wind,
+        value: Number(wind.toFixed(1)),
+        unit: 'km/h',
+        directionDeg: dir !== null && dir >= 0 ? Math.round(dir) : undefined,
+      });
+    }
+
+    const snow = parseMeteo3RNum(props.HS);
+    if (snow !== null && snow >= 0) {
+      items.push({
+        ...base,
+        id: `m3r-${code}-snow`,
+        category: 'snow',
+        categoryLabel: SENSOR_CATEGORY_LABELS.snow,
+        value: Math.round(snow),
+        unit: 'cm',
+      });
+    }
+  }
+
+  if (items.length === 0) return null;
+
+  const { sensors, categories } = pickNearestByCategory(
+    items,
+    lat,
+    lon,
+    ['rain', 'river', 'temp', 'wind', 'snow'],
+    10
+  );
+
+  return {
+    supported: true,
+    region: regionLabel,
+    networkName,
+    portalUrl,
+    updatedAt: refDate,
+    categories,
+    sensors,
+  };
+}
+
+function pickNearestByCategory(
+  items: Array<Omit<RegionalSensorReading, 'distanceKm'>>,
+  lat: number,
+  lon: number,
+  categoriesOrder: SensorCategory[],
+  perCategory = 10
+): {
+  sensors: RegionalSensorReading[];
+  categories: Array<{ id: SensorCategory; label: string; count: number }>;
+} {
+  const withDist: RegionalSensorReading[] = items.map((item) => ({
+    ...item,
+    distanceKm: Number(haversineKm(lat, lon, item.lat, item.lon).toFixed(1)),
+  }));
+
+  const picked: RegionalSensorReading[] = [];
+  const categories: Array<{ id: SensorCategory; label: string; count: number }> = [];
+
+  for (const cat of categoriesOrder) {
+    const group = withDist
+      .filter((s) => s.category === cat)
+      .sort((a, b) => a.distanceKm - b.distanceKm)
+      .slice(0, perCategory);
+    if (group.length > 0) {
+      categories.push({ id: cat, label: SENSOR_CATEGORY_LABELS[cat], count: group.length });
+      picked.push(...group);
+    }
+  }
+  picked.sort((a, b) => a.distanceKm - b.distanceKm);
+  return { sensors: picked, categories };
+}
+
+function buildOrderedThresholds(rawValues: Array<number | string | null | undefined>): SensorThresholds | undefined {
+  const nums = rawValues
+    .map((v) => (v === null || v === undefined || v === '' ? NaN : Number(v)))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  const unique: number[] = [];
+  for (const n of nums) {
+    if (unique.length === 0 || Math.abs(n - unique[unique.length - 1]) > 1e-4) {
+      unique.push(Number(n.toFixed(2)));
+    }
+  }
+  if (unique.length === 0) return undefined;
+  return {
+    s1: unique[0],
+    ...(unique[1] !== undefined ? { s2: unique[1] } : {}),
+    ...(unique[2] !== undefined ? { s3: unique[2] } : {}),
+  };
+}
+
+function computeThresholdState(
+  value: number,
+  thresholds?: SensorThresholds
+): {
+  thresholds?: SensorThresholds;
+  thresholdStatus?: ThresholdStatus;
+  thresholdPctOfS1?: number;
+  thresholdBarPct?: number;
+} {
+  if (!thresholds || !Number.isFinite(value)) return {};
+  const { s1, s2, s3 } = thresholds;
+  const maxRef = Math.max(s1, s2 ?? 0, s3 ?? 0) * 1.15;
+  const thresholdPctOfS1 = s1 > 0 ? Math.max(0, Math.round((value / s1) * 100)) : 0;
+  const thresholdBarPct = maxRef > 0 ? Math.max(0, Math.min(100, (value / maxRef) * 100)) : 0;
+
+  let thresholdStatus: ThresholdStatus = 'normal';
+  if (s3 !== undefined && value >= s3) {
+    thresholdStatus = 's3';
+  } else if (s2 !== undefined && value >= s2) {
+    thresholdStatus = 's2';
+  } else if (value >= s1) {
+    thresholdStatus = 's1';
+  } else if (s1 > 0 && value >= s1 * 0.7) {
+    thresholdStatus = 'near';
+  }
+
+  return { thresholds, thresholdStatus, thresholdPctOfS1, thresholdBarPct };
+}
+
+// --- Piemonte: ARPA Piemonte API Realtime (374 stations) ---
+
+interface RawPiemonteStation {
+  station_code?: string;
+  name?: string;
+  municipality?: string;
+  lat?: number;
+  lng?: number;
+  quote?: number;
+  threshold_level?: string | number | null;
+  guard_threshold?: string | number | null;
+  danger_threshold?: string | number | null;
+}
+
+interface RawPiemonteDataRow {
+  station_code?: string;
+  date?: string;
+  air_temperature?: number | null;
+  humidity?: number | null;
+  cum_rain_1h?: number | null;
+  wind?: number | null;
+  wind_direction?: number | null;
+  snow_height?: number | null;
+  hydrometric_level?: number | null;
+}
+
+let piemonteAnagCache: { byCode: Map<string, RawPiemonteStation>; fetchedAt: number } | null = null;
+let piemonteDataCache: { items: Array<Omit<RegionalSensorReading, 'distanceKm'>>; updatedAt: string; fetchedAt: number } | null = null;
+const PIEMONTE_ANAG_TTL_MS = 6 * 60 * 60 * 1000;
+const PIEMONTE_DATA_TTL_MS = 5 * 60 * 1000;
+
+function formatRomeLocalIsoMinute(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Rome',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) map[p.type] = p.value;
+  return `${map.year}-${map.month}-${map.day}T${map.hour}:${map.minute}`;
+}
+
+async function loadArpaPiemonte(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  if (!piemonteAnagCache || Date.now() - piemonteAnagCache.fetchedAt >= PIEMONTE_ANAG_TTL_MS) {
+    const r = await fetchWithTimeout(
+      'https://utility.arpa.piemonte.it/api_realtime/pie_anag',
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      10000
+    );
+    if (!r.ok) throw new Error('ARPA Piemonte anagrafica non raggiungibile');
+    const list = (await r.json()) as RawPiemonteStation[];
+    const byCode = new Map<string, RawPiemonteStation>();
+    if (Array.isArray(list)) {
+      for (const st of list) {
+        if (st.station_code && typeof st.lat === 'number' && typeof st.lng === 'number') {
+          byCode.set(String(st.station_code), st);
+        }
+      }
+    }
+    piemonteAnagCache = { byCode, fetchedAt: Date.now() };
+  }
+
+  if (!piemonteDataCache || Date.now() - piemonteDataCache.fetchedAt >= PIEMONTE_DATA_TTL_MS) {
+    const now = Date.now();
+    const dFrom = formatRomeLocalIsoMinute(new Date(now - 6 * 60 * 60 * 1000));
+    const dTo = formatRomeLocalIsoMinute(new Date(now));
+    const url = `https://utility.arpa.piemonte.it/api_realtime/data_pie?date_from=${encodeURIComponent(dFrom)}&date_to=${encodeURIComponent(dTo)}&page_size=1000`;
+    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } }, 12000);
+    if (!r.ok) throw new Error('ARPA Piemonte dati non raggiungibili');
+    const payload = (await r.json()) as { data?: RawPiemonteDataRow[]; total_pages?: number };
+    let rows: RawPiemonteDataRow[] = Array.isArray(payload.data) ? payload.data : [];
+
+    // Fetch up to 2 extra pages if needed so we capture the newest hourly reading per station
+    const pages = Math.min(payload.total_pages || 1, 3);
+    if (pages > 1) {
+      const extra = await Promise.all(
+        Array.from({ length: pages - 1 }, (_, i) =>
+          fetchWithTimeout(`${url}&page=${i + 2}`, { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } }, 10000)
+            .then(async (res) => (res.ok ? ((await res.json()) as { data?: RawPiemonteDataRow[] }).data || [] : []))
+            .catch(() => [])
+        )
+      );
+      rows = rows.concat(extra.flat());
+    }
+
+    // Keep newest non-null reading per (station_code, category)
+    const latestByKey = new Map<string, Omit<RegionalSensorReading, 'distanceKm'>>();
+    const upsert = (
+      st: RawPiemonteStation,
+      code: string,
+      category: SensorCategory,
+      val: number | null | undefined,
+      unit: string,
+      decimals: number,
+      refDate: string,
+      directionDeg?: number
+    ) => {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return;
+      const key = `${code}-${category}`;
+      const existing = latestByKey.get(key);
+      if (existing && existing.refDate >= refDate) return;
+      const riverThresholds =
+        category === 'river'
+          ? buildOrderedThresholds([st.threshold_level, st.guard_threshold, st.danger_threshold])
+          : undefined;
+      const value = Number(val.toFixed(decimals));
+      latestByKey.set(key, {
+        id: `pie-${code}-${category}`,
+        name: String(st.name || code).trim(),
+        municipality: String(st.municipality || 'Piemonte').trim(),
+        category,
+        categoryLabel: SENSOR_CATEGORY_LABELS[category],
+        value,
+        unit,
+        directionDeg,
+        altitude: typeof st.quote === 'number' && Number.isFinite(st.quote) ? Math.round(st.quote) : undefined,
+        lat: st.lat!,
+        lon: st.lng!,
+        refDate,
+        ...computeThresholdState(value, riverThresholds),
+      });
+    };
+
+    for (const row of rows) {
+      const code = row.station_code ? String(row.station_code) : '';
+      if (!code || !row.date) continue;
+      const st = piemonteAnagCache.byCode.get(code);
+      if (!st) continue;
+      const dir =
+        typeof row.wind_direction === 'number' && Number.isFinite(row.wind_direction) && row.wind_direction >= 0
+          ? Math.round(row.wind_direction)
+          : undefined;
+      upsert(st, code, 'rain', row.cum_rain_1h, 'mm', 1, row.date);
+      upsert(st, code, 'river', row.hydrometric_level, 'm', 2, row.date);
+      upsert(st, code, 'temp', row.air_temperature, '°C', 1, row.date);
+      upsert(st, code, 'wind', row.wind, 'km/h', 1, row.date, dir);
+      upsert(st, code, 'humidity', row.humidity, '%', 0, row.date);
+      upsert(st, code, 'snow', row.snow_height, 'cm', 0, row.date);
+    }
+
+    const items = Array.from(latestByKey.values());
+    if (items.length > 0) {
+      const latestRef = items.map((i) => i.refDate).filter(Boolean).sort().pop();
+      piemonteDataCache = {
+        items,
+        updatedAt: latestRef || new Date().toISOString(),
+        fetchedAt: Date.now(),
+      };
+    } else if (!piemonteDataCache) {
+      throw new Error('Nessun dato disponibile da ARPA Piemonte');
+    }
+  }
+
+  const { sensors, categories } = pickNearestByCategory(
+    piemonteDataCache.items,
+    lat,
+    lon,
+    ['rain', 'river', 'temp', 'wind', 'humidity', 'snow'],
+    10
+  );
+
+  return {
+    supported: sensors.length > 0,
+    region: 'Piemonte',
+    networkName: 'ARPA Piemonte · Rete meteo-idro',
+    portalUrl: 'https://www.arpa.piemonte.it/rischi_naturali/',
+    updatedAt: piemonteDataCache.updatedAt,
+    categories,
+    sensors,
+  };
+}
+
+// --- Friuli-Venezia Giulia: Protezione Civile FVG REST API ---
+
+let fvgStationsCache: { altById: Map<number, number>; fetchedAt: number } | null = null;
+let fvgMeasuresCache: { items: Array<Omit<RegionalSensorReading, 'distanceKm'>>; updatedAt: string; fetchedAt: number } | null = null;
+const FVG_STATIONS_TTL_MS = 6 * 60 * 60 * 1000;
+const FVG_MEASURES_TTL_MS = 3 * 60 * 1000;
+
+interface RawFvgMeasure {
+  station_id?: number;
+  station_name?: string;
+  sensor_id?: number;
+  lat?: number;
+  lon?: number;
+  dt?: string;
+  value?: number;
+}
+
+function parseFvgUtc(dt?: string): string {
+  if (!dt) return new Date().toISOString();
+  const normalized = dt.trim().replace(' ', 'T');
+  return normalized.endsWith('Z') ? normalized : `${normalized}Z`;
+}
+
+async function loadFvgSensors(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  if (!fvgStationsCache || Date.now() - fvgStationsCache.fetchedAt >= FVG_STATIONS_TTL_MS) {
+    try {
+      const r = await fetchWithTimeout(
+        'https://monitor.protezionecivile.fvg.it/api/stations',
+        { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+        10000
+      );
+      if (r.ok) {
+        const d = (await r.json()) as { stations?: Array<{ id?: number; alt?: number }> };
+        const altById = new Map<number, number>();
+        for (const st of d.stations || []) {
+          if (typeof st.id === 'number' && typeof st.alt === 'number' && Number.isFinite(st.alt)) {
+            altById.set(st.id, Math.round(st.alt));
+          }
+        }
+        fvgStationsCache = { altById, fetchedAt: Date.now() };
+      }
+    } catch {
+      // Altitude metadata is optional; keep going without it
+    }
+  }
+
+  if (!fvgMeasuresCache || Date.now() - fvgMeasuresCache.fetchedAt >= FVG_MEASURES_TTL_MS) {
+    const r = await fetchWithTimeout(
+      'https://monitor.protezionecivile.fvg.it/api/measures/latest',
+      { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+      12000
+    );
+    if (!r.ok) throw new Error('Protezione Civile FVG temporaneamente non raggiungibile');
+    const d = (await r.json()) as { measures?: RawFvgMeasure[] };
+    const measures = Array.isArray(d.measures) ? d.measures : [];
+
+    // Pair wind direction (sensor_id 5) per station_id
+    const windDirByStation = new Map<number, number>();
+    for (const m of measures) {
+      if (
+        m.sensor_id === 5 &&
+        typeof m.station_id === 'number' &&
+        typeof m.value === 'number' &&
+        Number.isFinite(m.value) &&
+        m.value >= 0
+      ) {
+        windDirByStation.set(m.station_id, Math.round(m.value));
+      }
+    }
+
+    const sensorSpecs: Record<number, { category: SensorCategory; unit: string; scale?: number; decimals: number }> = {
+      53: { category: 'rain', unit: 'mm', decimals: 1 }, // Prec_60_min
+      24: { category: 'river', unit: 'm', decimals: 2 }, // IDRO
+      2: { category: 'temp', unit: '°C', decimals: 1 }, // T
+      6: { category: 'wind', unit: 'km/h', scale: 3.6, decimals: 1 }, // Vv m/s -> km/h
+      17: { category: 'pressure', unit: 'hPa', decimals: 1 }, // B
+      23: { category: 'snow', unit: 'cm', decimals: 0 }, // NIVO
+      3: { category: 'humidity', unit: '%', decimals: 0 }, // U
+    };
+
+    const items: Array<Omit<RegionalSensorReading, 'distanceKm'>> = [];
+    for (const m of measures) {
+      if (typeof m.sensor_id !== 'number' || typeof m.station_id !== 'number') continue;
+      const spec = sensorSpecs[m.sensor_id];
+      if (!spec) continue;
+      if (
+        typeof m.lat !== 'number' ||
+        typeof m.lon !== 'number' ||
+        typeof m.value !== 'number' ||
+        !Number.isFinite(m.value) ||
+        !m.station_name
+      ) {
+        continue;
+      }
+      const val = spec.scale ? m.value * spec.scale : m.value;
+      items.push({
+        id: `fvg-${m.sensor_id}-${m.station_id}`,
+        name: String(m.station_name).trim(),
+        municipality: 'Friuli-Venezia Giulia',
+        category: spec.category,
+        categoryLabel: SENSOR_CATEGORY_LABELS[spec.category],
+        value: Number(val.toFixed(spec.decimals)),
+        unit: spec.unit,
+        directionDeg: spec.category === 'wind' ? windDirByStation.get(m.station_id) : undefined,
+        altitude: fvgStationsCache?.altById.get(m.station_id),
+        lat: m.lat,
+        lon: m.lon,
+        refDate: parseFvgUtc(m.dt),
+      });
+    }
+
+    if (items.length > 0) {
+      const latestRef = items.map((i) => i.refDate).filter(Boolean).sort().pop();
+      fvgMeasuresCache = {
+        items,
+        updatedAt: latestRef || new Date().toISOString(),
+        fetchedAt: Date.now(),
+      };
+    } else if (!fvgMeasuresCache) {
+      throw new Error('Nessuna misura disponibile da Protezione Civile FVG');
+    }
+  }
+
+  const { sensors, categories } = pickNearestByCategory(
+    fvgMeasuresCache.items,
+    lat,
+    lon,
+    ['rain', 'river', 'temp', 'wind', 'pressure', 'snow', 'humidity'],
+    10
+  );
+
+  return {
+    supported: sensors.length > 0,
+    region: 'Friuli-Venezia Giulia',
+    networkName: 'Protezione Civile FVG · Rete idrometeo',
+    portalUrl: 'https://www.meteo.fvg.it/',
+    updatedAt: fvgMeasuresCache.updatedAt,
+    categories,
+    sensors,
+  };
+}
+
+// --- Emilia-Romagna: Allerta Meteo Emilia-Romagna / ARPAE ---
+
+interface RawErSensorRow {
+  idstazione?: string;
+  nomestaz?: string;
+  lon?: string;
+  lat?: string;
+  value?: number | null;
+  soglia1?: number | null;
+  soglia2?: number | null;
+  soglia3?: number | null;
+}
+
+let erSensorsCache: { items: Array<Omit<RegionalSensorReading, 'distanceKm'>>; updatedAt: string; fetchedAt: number } | null = null;
+const ER_SENSORS_TTL_MS = 3 * 60 * 1000;
+
+async function fetchErVariable(variable: string, bucketMs: number): Promise<RawErSensorRow[]> {
+  const url = `https://allertameteo.regione.emilia-romagna.it/o/api/allerta/get-sensor-values-no-time?variabile=${encodeURIComponent(variable)}&time=${bucketMs}`;
+  const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } }, 10000);
+  if (!r.ok) return [];
+  const data = (await r.json()) as RawErSensorRow[];
+  return Array.isArray(data) ? data.slice(1) : [];
+}
+
+async function loadEmiliaRomagnaSensors(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  if (!erSensorsCache || Date.now() - erSensorsCache.fetchedAt >= ER_SENSORS_TTL_MS) {
+    const nowMs = Date.now();
+    const halfHourMs = 30 * 60 * 1000;
+    const candidateBuckets = [
+      Math.floor(nowMs / halfHourMs) * halfHourMs,
+      Math.floor((nowMs - halfHourMs) / halfHourMs) * halfHourMs,
+      Math.floor((nowMs - 2 * halfHourMs) / halfHourMs) * halfHourMs,
+    ];
+
+    let activeBucket = candidateBuckets[0];
+    let probeRows: RawErSensorRow[] = [];
+    for (const b of candidateBuckets) {
+      const rows = await fetchErVariable('254,0,0/1,-,-,-/B13215', b).catch(() => []);
+      const validCount = rows.filter((x) => typeof x.value === 'number' && Number.isFinite(x.value)).length;
+      if (validCount >= 20) {
+        activeBucket = b;
+        probeRows = rows;
+        break;
+      }
+    }
+
+    const [rainRows, tempRows, windRows, windDirRows, pressRows, humRows] = await Promise.all([
+      // 30m precipitation carries official soglia1/soglia2/soglia3 thresholds on 223 stations
+      fetchErVariable('1,0,1800/1,-,-,-/B13011', activeBucket).catch(() => []),
+      fetchErVariable('254,0,0/103,2000,-,-/B12101', activeBucket).catch(() => []),
+      fetchErVariable('254,0,0/103,10000,-,-/B11002', activeBucket).catch(() => []),
+      fetchErVariable('254,0,0/103,10000,-,-/B11001', activeBucket).catch(() => []),
+      fetchErVariable('254,0,0/1,-,-,-/B10004', activeBucket).catch(() => []),
+      fetchErVariable('254,0,0/103,2000,-,-/B13003', activeBucket).catch(() => []),
+    ]);
+
+    const refIso = new Date(activeBucket).toISOString();
+    const windDirByStation = new Map<string, number>();
+    for (const d of windDirRows) {
+      if (d.idstazione && typeof d.value === 'number' && Number.isFinite(d.value) && d.value >= 0) {
+        windDirByStation.set(String(d.idstazione), Math.round(d.value));
+      }
+    }
+
+    const items: Array<Omit<RegionalSensorReading, 'distanceKm'>> = [];
+    const appendRows = (
+      rows: RawErSensorRow[],
+      category: SensorCategory,
+      unit: string,
+      transform: (v: number) => number,
+      decimals: number,
+      withThresholds = false
+    ) => {
+      for (const row of rows) {
+        if (typeof row.value !== 'number' || !Number.isFinite(row.value) || !row.nomestaz) continue;
+        const sLat = Number(row.lat) / 100000;
+        const sLon = Number(row.lon) / 100000;
+        if (!Number.isFinite(sLat) || !Number.isFinite(sLon) || sLat < 43 || sLat > 46 || sLon < 8 || sLon > 14) {
+          continue;
+        }
+        const stId = String(row.idstazione || row.nomestaz);
+        const value = transform(row.value);
+        if (!Number.isFinite(value)) continue;
+        const rounded = Number(value.toFixed(decimals));
+        const thresholds = withThresholds
+          ? buildOrderedThresholds([row.soglia1, row.soglia2, row.soglia3])
+          : undefined;
+        items.push({
+          id: `er-${category}-${stId}`,
+          name: String(row.nomestaz).trim(),
+          municipality: 'Emilia-Romagna',
+          category,
+          categoryLabel: SENSOR_CATEGORY_LABELS[category],
+          value: rounded,
+          unit,
+          directionDeg: category === 'wind' ? windDirByStation.get(stId) : undefined,
+          lat: sLat,
+          lon: sLon,
+          refDate: refIso,
+          ...computeThresholdState(rounded, thresholds),
+        });
+      }
+    };
+
+    appendRows(rainRows, 'rain', 'mm/30m', (v) => v, 1, true);
+    appendRows(probeRows, 'river', 'm', (v) => v, 2, true);
+    appendRows(tempRows, 'temp', '°C', (v) => v - 273.15, 1); // Kelvin -> °C
+    appendRows(windRows, 'wind', 'km/h', (v) => v * 3.6, 1); // m/s -> km/h
+    appendRows(pressRows, 'pressure', 'hPa', (v) => v / 100, 1); // Pa -> hPa
+    appendRows(humRows, 'humidity', '%', (v) => v, 0);
+
+    if (items.length > 0) {
+      erSensorsCache = {
+        items,
+        updatedAt: refIso,
+        fetchedAt: Date.now(),
+      };
+    } else if (!erSensorsCache) {
+      throw new Error('Allerta Meteo Emilia-Romagna temporaneamente non raggiungibile');
+    }
+  }
+
+  const { sensors, categories } = pickNearestByCategory(
+    erSensorsCache.items,
+    lat,
+    lon,
+    ['rain', 'river', 'temp', 'wind', 'pressure', 'humidity'],
+    10
+  );
+
+  return {
+    supported: sensors.length > 0,
+    region: 'Emilia-Romagna',
+    networkName: 'Allerta Meteo Emilia-Romagna · ARPAE',
+    portalUrl: 'https://allertameteo.regione.emilia-romagna.it/',
+    updatedAt: erSensorsCache.updatedAt,
+    categories,
+    sensors,
+  };
+}
+
+// --- Trentino-Alto Adige: Meteotrentino (TN) + Open Data Hub / SIAG (BZ) ---
+
+interface TrentinoStation {
+  code: string;
+  name: string;
+  lat: number;
+  lon: number;
+  altitude?: number;
+}
+
+interface RawOdhMeteoRow {
+  scode?: string;
+  sname?: string;
+  smetadata?: { name_it?: string; name_de?: string };
+  scoordinate?: { x?: number; y?: number };
+  mvalue?: number;
+  mvalidtime?: string;
+  sorigin?: string;
+}
+
+let trentinoStationsCache: { items: TrentinoStation[]; fetchedAt: number } | null = null;
+const TRENTINO_STATIONS_TTL_MS = 6 * 60 * 60 * 1000;
+
+let bolzanoCache: { items: Array<Omit<RegionalSensorReading, 'distanceKm'>>; updatedAt: string; fetchedAt: number } | null = null;
+const BOLZANO_TTL_MS = 5 * 60 * 1000;
+
+function parseOdhTime(raw?: string): string {
+  if (!raw) return new Date().toISOString();
+  const normalized = raw.trim().replace(' ', 'T').replace(/\+0000$/, 'Z');
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
+}
+
+async function loadBolzanoOdhItems(): Promise<Array<Omit<RegionalSensorReading, 'distanceKm'>>> {
+  if (bolzanoCache && Date.now() - bolzanoCache.fetchedAt < BOLZANO_TTL_MS) {
+    return bolzanoCache.items;
+  }
+
+  const sinceIso = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().slice(0, 19);
+  const specs: Array<{ slug: string; category: SensorCategory; unit: string; scale?: number; decimals: number }> = [
+    { slug: 'precipitation', category: 'rain', unit: 'mm', decimals: 1 },
+    { slug: 'air-temperature', category: 'temp', unit: '°C', decimals: 1 },
+    { slug: 'wind-speed', category: 'wind', unit: 'km/h', scale: 3.6, decimals: 1 },
+    { slug: 'air-humidity', category: 'humidity', unit: '%', decimals: 0 },
+  ];
+
+  const results = await Promise.all(
+    specs.map(async (spec) => {
+      try {
+        const url = `https://mobility.api.opendatahub.com/v2/flat,node/MeteoStation/${spec.slug}/latest?limit=250&where=and(savailable.eq.true,mvalidtime.gt.${encodeURIComponent(sinceIso)})`;
+        const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } }, 9000);
+        if (!r.ok) return [];
+        const d = (await r.json()) as { data?: RawOdhMeteoRow[] };
+        const rows = Array.isArray(d.data) ? d.data : [];
+
+        // Keep newest valid row per station
+        const latestByStation = new Map<string, Omit<RegionalSensorReading, 'distanceKm'>>();
+        for (const row of rows) {
+          const code = row.scode;
+          const sLon = row.scoordinate?.x;
+          const sLat = row.scoordinate?.y;
+          const valRaw = row.mvalue;
+          if (
+            !code ||
+            typeof sLon !== 'number' ||
+            typeof sLat !== 'number' ||
+            typeof valRaw !== 'number' ||
+            !Number.isFinite(valRaw)
+          ) {
+            continue;
+          }
+          const refDate = parseOdhTime(row.mvalidtime);
+          const existing = latestByStation.get(code);
+          if (existing && existing.refDate >= refDate) continue;
+
+          const name = String(row.smetadata?.name_it || row.sname || code).trim();
+          const finalVal = spec.scale ? valRaw * spec.scale : valRaw;
+          latestByStation.set(code, {
+            id: `bz-${spec.category}-${code}`,
+            name,
+            municipality: 'Provincia di Bolzano',
+            category: spec.category,
+            categoryLabel: SENSOR_CATEGORY_LABELS[spec.category],
+            value: Number(finalVal.toFixed(spec.decimals)),
+            unit: spec.unit,
+            lat: sLat,
+            lon: sLon,
+            refDate,
+          });
+        }
+        return Array.from(latestByStation.values());
+      } catch {
+        return [];
+      }
+    })
+  );
+
+  const items = results.flat();
+  if (items.length > 0) {
+    const latestRef = items.map((i) => i.refDate).filter(Boolean).sort().pop();
+    bolzanoCache = {
+      items,
+      updatedAt: latestRef || new Date().toISOString(),
+      fetchedAt: Date.now(),
+    };
+  }
+  return bolzanoCache?.items || [];
+}
+
+async function loadMeteotrentino(lat: number, lon: number): Promise<RegionalSensorsResponse> {
+  const [trentinoItems, bolzanoItems] = await Promise.all([
+    (async (): Promise<Array<Omit<RegionalSensorReading, 'distanceKm'>>> => {
+      try {
+        if (!trentinoStationsCache || Date.now() - trentinoStationsCache.fetchedAt >= TRENTINO_STATIONS_TTL_MS) {
+          const r = await fetchWithTimeout(
+            'https://dati.meteotrentino.it/service.asmx/listaStazioni',
+            { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+            10000
+          );
+          if (!r.ok) return [];
+          const xml = await r.text();
+          const blocks = xml.match(/<anagrafica>[\s\S]*?<\/anagrafica>/g) || [];
+          const parsed: TrentinoStation[] = [];
+          for (const b of blocks) {
+            const code = extractXmlTag(b, 'codice');
+            const name = extractXmlTag(b, 'nome');
+            const sLat = Number(extractXmlTag(b, 'latitudine'));
+            const sLon = Number(extractXmlTag(b, 'longitudine'));
+            const alt = Number(extractXmlTag(b, 'quota'));
+            if (!code || !name || !Number.isFinite(sLat) || !Number.isFinite(sLon)) continue;
+            parsed.push({
+              code,
+              name,
+              lat: sLat,
+              lon: sLon,
+              altitude: Number.isFinite(alt) ? Math.round(alt) : undefined,
+            });
+          }
+          trentinoStationsCache = { items: parsed, fetchedAt: Date.now() };
+        }
+
+        const nearest = trentinoStationsCache.items
+          .map((s) => ({ ...s, distanceKm: haversineKm(lat, lon, s.lat, s.lon) }))
+          .sort((a, b) => a.distanceKm - b.distanceKm)
+          .slice(0, 6);
+
+        const fetched = await Promise.all(
+          nearest.map(async (st) => {
+            try {
+              const r = await fetchWithTimeout(
+                `https://dati.meteotrentino.it/service.asmx/ultimiDatiStazione?codice=${encodeURIComponent(st.code)}`,
+                { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+                8000
+              );
+              if (!r.ok) return [];
+              const xml = await r.text();
+              const out: Array<Omit<RegionalSensorReading, 'distanceKm'>> = [];
+
+              const tempMatches = [
+                ...xml.matchAll(/<temperatura_aria[^>]*>[\s\S]*?<data>([^<]+)<\/data>[\s\S]*?<temperatura>([^<]+)<\/temperatura>/g),
+              ];
+              const lastTemp = tempMatches[tempMatches.length - 1];
+              if (lastTemp && Number.isFinite(Number(lastTemp[2]))) {
+                out.push({
+                  id: `tn-temp-${st.code}`,
+                  name: st.name,
+                  municipality: 'Provincia di Trento',
+                  category: 'temp',
+                  categoryLabel: SENSOR_CATEGORY_LABELS.temp,
+                  value: Number(Number(lastTemp[2]).toFixed(1)),
+                  unit: '°C',
+                  altitude: st.altitude,
+                  lat: st.lat,
+                  lon: st.lon,
+                  refDate: lastTemp[1],
+                });
+              }
+
+              const rainVal = Number(extractXmlTag(xml, 'rain'));
+              if (Number.isFinite(rainVal)) {
+                out.push({
+                  id: `tn-rain-${st.code}`,
+                  name: st.name,
+                  municipality: 'Provincia di Trento',
+                  category: 'rain',
+                  categoryLabel: SENSOR_CATEGORY_LABELS.rain,
+                  value: Number(rainVal.toFixed(1)),
+                  unit: 'mm',
+                  altitude: st.altitude,
+                  lat: st.lat,
+                  lon: st.lon,
+                  refDate: lastTemp?.[1] || new Date().toISOString(),
+                });
+              }
+              return out;
+            } catch {
+              return [];
+            }
+          })
+        );
+        return fetched.flat();
+      } catch {
+        return [];
+      }
+    })(),
+    loadBolzanoOdhItems().catch(() => []),
+  ]);
+
+  const combined = [...trentinoItems, ...bolzanoItems];
+  const { sensors, categories } = pickNearestByCategory(
+    combined,
+    lat,
+    lon,
+    ['rain', 'temp', 'wind', 'humidity'],
+    8
+  );
+  const latestDate = sensors.map((s) => s.refDate).filter(Boolean).sort().pop();
+
+  const hasTn = sensors.some((s) => s.id.startsWith('tn-'));
+  const hasBz = sensors.some((s) => s.id.startsWith('bz-'));
+  const networkName =
+    hasTn && hasBz
+      ? 'Meteotrentino (TN) · Open Data Hub Alto Adige (BZ)'
+      : hasBz
+        ? 'Open Data Hub · Provincia di Bolzano (SIAG)'
+        : 'Meteotrentino · Provincia di Trento';
+
+  return {
+    supported: sensors.length > 0,
+    region: 'Trentino-Alto Adige',
+    networkName,
+    portalUrl: hasBz && !hasTn ? 'https://meteo.provincia.bz.it/' : 'https://www.meteotrentino.it/',
+    updatedAt: latestDate || new Date().toISOString(),
+    categories,
+    sensors,
+  };
+}
+
+// --- Secondary volunteer fallback: Italia Meteo Network (CC BY 4.0) ---
+
+interface RawImnStation {
+  id?: number;
+  name?: string;
+  region?: string;
+  lat?: number;
+  lon?: number;
+  altitude?: number;
+  online?: boolean;
+  ts?: number;
+  temp?: number | null;
+  hum?: number | null;
+  press?: number | null;
+  wind?: number | null;
+  wdir?: number | null;
+  rain_day?: number | null;
+}
+
+let imnCache: { items: RawImnStation[]; fetchedAt: number } | null = null;
+const IMN_TTL_MS = 5 * 60 * 1000;
+
+async function loadItaliaMeteoNetworkFallback(
+  region: string,
+  lat: number,
+  lon: number
+): Promise<RegionalSensorsResponse | null> {
+  if (!imnCache || Date.now() - imnCache.fetchedAt >= IMN_TTL_MS) {
+    try {
+      const r = await fetchWithTimeout(
+        'https://italiameteonetwork.it/api/v1/stazioni',
+        { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+        8000
+      );
+      if (!r.ok) return null;
+      const d = (await r.json()) as { stazioni?: RawImnStation[] };
+      const stazioni = Array.isArray(d.stazioni) ? d.stazioni.filter((s) => s.online) : [];
+      imnCache = { items: stazioni, fetchedAt: Date.now() };
+    } catch {
+      return null;
+    }
+  }
+
+  const MAX_VOLUNTEER_DISTANCE_KM = 50;
+  const canonical = canonicalizeRegionName(region);
+  const matching = imnCache.items.filter(
+    (s) =>
+      s.online &&
+      typeof s.lat === 'number' &&
+      typeof s.lon === 'number' &&
+      canonicalizeRegionName(s.region || '') === canonical &&
+      haversineKm(lat, lon, s.lat, s.lon) <= MAX_VOLUNTEER_DISTANCE_KM
+  );
+
+  if (matching.length === 0) return null;
+
+  const items: Array<Omit<RegionalSensorReading, 'distanceKm'>> = [];
+  for (const st of matching) {
+    const refDate =
+      typeof st.ts === 'number' && st.ts > 0
+        ? new Date(st.ts * 1000).toISOString()
+        : new Date().toISOString();
+    const base = {
+      name: String(st.name || 'Stazione meteo').trim(),
+      municipality: canonical,
+      altitude: typeof st.altitude === 'number' && Number.isFinite(st.altitude) ? Math.round(st.altitude) : undefined,
+      lat: st.lat!,
+      lon: st.lon!,
+      refDate,
+    };
+    const idPrefix = `imn-${st.id ?? base.name}`;
+
+    if (typeof st.rain_day === 'number' && Number.isFinite(st.rain_day)) {
+      items.push({ ...base, id: `${idPrefix}-rain`, category: 'rain', categoryLabel: SENSOR_CATEGORY_LABELS.rain, value: Number(st.rain_day.toFixed(1)), unit: 'mm' });
+    }
+    if (typeof st.temp === 'number' && Number.isFinite(st.temp)) {
+      items.push({ ...base, id: `${idPrefix}-temp`, category: 'temp', categoryLabel: SENSOR_CATEGORY_LABELS.temp, value: Number(st.temp.toFixed(1)), unit: '°C' });
+    }
+    if (typeof st.wind === 'number' && Number.isFinite(st.wind)) {
+      items.push({
+        ...base,
+        id: `${idPrefix}-wind`,
+        category: 'wind',
+        categoryLabel: SENSOR_CATEGORY_LABELS.wind,
+        value: Number(st.wind.toFixed(1)),
+        unit: 'km/h',
+        directionDeg: typeof st.wdir === 'number' && Number.isFinite(st.wdir) && st.wdir >= 0 ? Math.round(st.wdir) : undefined,
+      });
+    }
+    if (typeof st.press === 'number' && Number.isFinite(st.press)) {
+      items.push({ ...base, id: `${idPrefix}-press`, category: 'pressure', categoryLabel: SENSOR_CATEGORY_LABELS.pressure, value: Number(st.press.toFixed(1)), unit: 'hPa' });
+    }
+    if (typeof st.hum === 'number' && Number.isFinite(st.hum)) {
+      items.push({ ...base, id: `${idPrefix}-hum`, category: 'humidity', categoryLabel: SENSOR_CATEGORY_LABELS.humidity, value: Math.round(st.hum), unit: '%' });
+    }
+  }
+
+  if (items.length === 0) return null;
+
+  const { sensors, categories } = pickNearestByCategory(
+    items,
+    lat,
+    lon,
+    ['rain', 'temp', 'wind', 'pressure', 'humidity'],
+    8
+  );
+  const latestDate = sensors.map((s) => s.refDate).filter(Boolean).sort().pop();
+
+  return {
+    supported: true,
+    isVolunteer: true,
+    region: canonical,
+    networkName: 'Italia Meteo Network (rete volontaria)',
+    portalUrl: findRegionalPortal(canonical).url,
+    updatedAt: latestDate || new Date().toISOString(),
+    categories,
+    sensors,
+    supportedRegions: OFFICIAL_SENSOR_REGIONS,
+    note: 'Dati da stazioni volontarie Italia Meteo Network (CC BY 4.0): utili come riferimento locale, possono contenere imprecisioni.',
+  };
+}
+
+app.get('/api/sensors/region', async (req: Request, res: Response) => {
+  const region = canonicalizeRegionName(String(req.query.region || ''));
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    res.status(400).json({ error: 'Coordinate mancanti (lat, lon).' });
+    return;
+  }
+
+  try {
+    let payload: RegionalSensorsResponse;
+    if (region === 'Liguria') {
+      payload = await loadOmirlLiguria(lat, lon);
+    } else if (region === 'Lombardia') {
+      payload = await loadArpaLombardia(lat, lon);
+    } else if (region === 'Piemonte') {
+      payload = await loadArpaPiemonte(lat, lon);
+    } else if (region === "Valle d'Aosta") {
+      const vdaPayload = await loadMeteo3RRegion(
+        'VDA',
+        "Valle d'Aosta",
+        'Centro Funzionale VdA · Meteo 3R',
+        'https://cf.regione.vda.it/',
+        lat,
+        lon
+      );
+      if (vdaPayload) {
+        payload = vdaPayload;
+      } else {
+        const portal = findRegionalPortal(region);
+        payload = {
+          supported: false,
+          region,
+          networkName: portal.label,
+          portalUrl: portal.url,
+          updatedAt: new Date().toISOString(),
+          categories: [],
+          sensors: [],
+          supportedRegions: OFFICIAL_SENSOR_REGIONS,
+          note: `I sensori ufficiali di ${region} sono consultabili direttamente sul portale regionale qui sotto.`,
+        };
+      }
+    } else if (region === 'Emilia-Romagna') {
+      payload = await loadEmiliaRomagnaSensors(lat, lon);
+    } else if (region === 'Friuli-Venezia Giulia') {
+      payload = await loadFvgSensors(lat, lon);
+    } else if (region === 'Trentino-Alto Adige') {
+      payload = await loadMeteotrentino(lat, lon);
+    } else {
+      const volunteerFallback = await loadItaliaMeteoNetworkFallback(region, lat, lon);
+      if (volunteerFallback) {
+        payload = volunteerFallback;
+      } else {
+        const portal = findRegionalPortal(region);
+        payload = {
+          supported: false,
+          region,
+          networkName: portal.label,
+          portalUrl: portal.url,
+          updatedAt: new Date().toISOString(),
+          categories: [],
+          sensors: [],
+          supportedRegions: OFFICIAL_SENSOR_REGIONS,
+          note: `I sensori ufficiali di ${region} sono consultabili direttamente sul portale regionale qui sotto.`,
+        };
+      }
+    }
+    res.setHeader('Cache-Control', 'public, max-age=120, must-revalidate');
+    res.json(payload);
+  } catch (err) {
+    console.warn('Sensori regionali non raggiungibili per', region, (err as Error)?.message || err);
+    const portal = findRegionalPortal(region);
+    res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+    res.json({
+      supported: false,
+      region,
+      networkName: portal.label,
+      portalUrl: portal.url,
+      updatedAt: new Date().toISOString(),
+      categories: [],
+      sensors: [],
+      supportedRegions: OFFICIAL_SENSOR_REGIONS,
+      note: `I sensori di ${region} sono momentaneamente non raggiungibili. Consulta il portale ufficiale regionale qui sotto.`,
+    } satisfies RegionalSensorsResponse);
+  }
+});
+
+// ---------------- MUNICIPAL ORDINANCES (IndicePA + official municipality website scan) ----------------
+
+const INDICEPA_RESOURCE_ID = 'd09adf99-dc10-4349-8c53-27b1e5aa97b6';
+const ORDINANCES_TTL_MS = 15 * 60 * 1000;
+const ordinancesCache = new Map<string, { data: MunicipalOrdinancesResponse; fetchedAt: number }>();
+
+function isSafePublicHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.')) return false;
+    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+    // Block raw IPv4 / IPv6 literals to prevent SSRF to internal networks
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeInstitutionalUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/\s+/g, '');
+  if (!trimmed) return null;
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return isSafePublicHttpUrl(withProto) ? withProto : null;
+}
+
+function getBaseDomain(hostname: string): string {
+  const parts = hostname.toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  // Keep 3 parts for institutional Italian domains like comune.genova.it or comune.sestri-levante.ge.it
+  if (parts.length >= 4 && parts[parts.length - 1] === 'it' && parts[parts.length - 2].length === 2) {
+    return parts.slice(-4).join('.');
+  }
+  return parts.slice(-3).join('.');
+}
+
+function extractHtmlLinks(
+  html: string,
+  baseUrl: string
+): Array<{ text: string; url: string; blob: string }> {
+  const results: Array<{ text: string; url: string; blob: string }> = [];
+  const regex = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(html)) !== null) {
+    const rawHref = match[1].trim();
+    if (!rawHref || rawHref.startsWith('#') || /^(javascript|mailto|tel|data):/i.test(rawHref)) continue;
+    let resolved: string;
+    try {
+      resolved = new URL(rawHref, baseUrl).toString();
+    } catch {
+      continue;
+    }
+    if (!isSafePublicHttpUrl(resolved)) continue;
+    const text = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    if (text.length < 4 || text.length > 220) continue;
+    results.push({
+      text,
+      url: resolved,
+      blob: `${text} ${resolved}`.toLowerCase(),
+    });
+  }
+  return results;
+}
+
+interface IndicePaRecord {
+  Denominazione_ente?: string;
+  Sito_istituzionale?: string;
+  Codice_Categoria?: string;
+  Tipologia?: string;
+  Indirizzo?: string;
+}
+
+async function resolveMunicipalityWebsite(
+  municipalityName: string
+): Promise<{ officialName: string; websiteUrl: string } | null> {
+  const cleanName = municipalityName.trim();
+  const normTarget = normalizeText(cleanName);
+  const queryTerm = normTarget === 'roma' ? 'Roma Capitale' : `Comune di ${cleanName}`;
+
+  const q = new URLSearchParams({
+    resource_id: INDICEPA_RESOURCE_ID,
+    q: queryTerm,
+    limit: '25',
+  });
+  const res = await fetchWithTimeout(
+    `https://indicepa.gov.it/ipa-dati/api/3/action/datastore_search?${q.toString()}`,
+    { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+    8000
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as { result?: { records?: IndicePaRecord[] } };
+  const records = json.result?.records || [];
+
+  const candidates = records.filter((r) => {
+    const denom = normalizeText(r.Denominazione_ente || '');
+    const exactMatch =
+      normTarget === 'roma'
+        ? denom === 'roma capitale'
+        : denom === `comune di ${normTarget}`;
+    return exactMatch && Boolean(normalizeInstitutionalUrl(r.Sito_istituzionale));
+  });
+
+  if (candidates.length === 0) return null;
+  // Prefer official municipality category L6 when present
+  const best = candidates.find((c) => c.Codice_Categoria === 'L6') || candidates[0];
+  const websiteUrl = normalizeInstitutionalUrl(best.Sito_istituzionale);
+  if (!websiteUrl) return null;
+  return {
+    officialName: (best.Denominazione_ente || `Comune di ${cleanName}`).trim(),
+    websiteUrl,
+  };
+}
+
+async function fetchMunicipalHtml(url: string, timeoutMs = 7000): Promise<string | null> {
+  if (!isSafePublicHttpUrl(url)) return null;
+  try {
+    const r = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; AllertaComune-PWA/1.0)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      },
+      timeoutMs
+    );
+    if (!r.ok) return null;
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('html') && !ct.includes('xml')) return null;
+    const text = await r.text();
+    return text.slice(0, 350000);
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/municipalities/ordinances', async (req: Request, res: Response) => {
+  const name = String(req.query.name || '').trim();
+  const region = canonicalizeRegionName(String(req.query.region || ''));
+  if (!name || name.length > 100) {
+    res.status(400).json({ error: 'Nome comune non valido.' });
+    return;
+  }
+
+  const cacheKey = `${normalizeText(name)}|${region}`;
+  const cached = ordinancesCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < ORDINANCES_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
+    res.json(cached.data);
+    return;
+  }
+
+  try {
+    const resolved = await resolveMunicipalityWebsite(name);
+    if (!resolved) {
+      const fallback: MunicipalOrdinancesResponse = {
+        municipality: name,
+        region,
+        officialName: null,
+        websiteUrl: null,
+        alboUrl: null,
+        protezioneCivileUrl: null,
+        ordinances: [],
+        fetchedAt: new Date().toISOString(),
+        note: `Sito istituzionale ufficiale non trovato automaticamente nell'indice PA per ${name}.`,
+      };
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(fallback);
+      return;
+    }
+
+    const { officialName, websiteUrl } = resolved;
+    let html = await fetchMunicipalHtml(websiteUrl);
+    if (!html && websiteUrl.startsWith('https://')) {
+      html = await fetchMunicipalHtml(websiteUrl.replace(/^https:\/\//i, 'http://'));
+    }
+
+    let alboUrl: string | null = null;
+    let protezioneCivileUrl: string | null = null;
+    const ordinances: OrdinanceLinkItem[] = [];
+    const seenUrls = new Set<string>();
+
+    const addOrdinance = (title: string, url: string, source: OrdinanceLinkItem['source']) => {
+      if (ordinances.length >= 8 || seenUrls.has(url)) return;
+      seenUrls.add(url);
+      ordinances.push({ title, url, source });
+    };
+
+    if (html) {
+      const links = extractHtmlLinks(html, websiteUrl);
+      for (const l of links) {
+        if (
+          !alboUrl &&
+          (l.blob.includes('albo pretorio') ||
+            l.blob.includes('albo online') ||
+            l.blob.includes('albopretorio') ||
+            l.blob.includes('albo-pretorio') ||
+            l.blob.includes('alboon'))
+        ) {
+          alboUrl = l.url;
+        }
+        if (
+          !protezioneCivileUrl &&
+          (l.blob.includes('protezione civile') ||
+            l.blob.includes('protezione-civile') ||
+            l.blob.includes('protezionecivile'))
+        ) {
+          protezioneCivileUrl = l.url;
+        }
+      }
+
+      const strongKeywords = [
+        'ordinanza',
+        'chiusura scuole',
+        'scuole chiuse',
+        'allerta meteo',
+        'allerta rossa',
+        'allerta arancione',
+        'allerta gialla',
+        'chiusura parchi',
+        'chiusura cimiter',
+        'sospensione attivit',
+        'sottopass',
+        'centro operativo comunale',
+        'evacuazion',
+        'esondazion',
+      ];
+      for (const l of links) {
+        if (l.url === alboUrl || l.url === protezioneCivileUrl) continue;
+        const lowerText = l.text.toLowerCase();
+        // Skip generic 1-word menu items like "Ordinanze" when scanning homepage news
+        const isMatched = strongKeywords.some((k) => lowerText.includes(k));
+        if (isMatched && l.text.length >= 12) {
+          addOrdinance(l.text, l.url, 'home');
+        }
+      }
+
+      // Optional lightweight scan of the municipality's Albo Pretorio page (same institutional domain)
+      if (alboUrl && ordinances.length < 6) {
+        try {
+          const siteBase = getBaseDomain(new URL(websiteUrl).hostname);
+          const alboBase = getBaseDomain(new URL(alboUrl).hostname);
+          if (siteBase === alboBase) {
+            const alboHtml = await fetchMunicipalHtml(alboUrl, 5000);
+            if (alboHtml) {
+              const alboLinks = extractHtmlLinks(alboHtml, alboUrl);
+              const alboKeywords = ['ordinanza', 'allerta', 'chiusura', 'scuol', 'meteo', 'protezione civile', 'sospensione'];
+              for (const l of alboLinks) {
+                if (alboKeywords.some((k) => l.text.toLowerCase().includes(k)) && l.text.length >= 14) {
+                  addOrdinance(l.text, l.url, 'albo');
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore secondary Albo scan failures
+        }
+      }
+    }
+
+    const payload: MunicipalOrdinancesResponse = {
+      municipality: name,
+      region,
+      officialName,
+      websiteUrl,
+      alboUrl,
+      protezioneCivileUrl,
+      ordinances,
+      fetchedAt: new Date().toISOString(),
+      note:
+        ordinances.length === 0
+          ? alboUrl
+            ? 'Nessuna ordinanza di allerta individuata automaticamente in home page: consulta l’Albo Pretorio ufficiale per eventuali atti pubblicati.'
+            : 'Nessun link diretto ad ordinanze rilevato in home page: verifica sul sito istituzionale del Comune.'
+          : undefined,
+    };
+
+    ordinancesCache.set(cacheKey, { data: payload, fetchedAt: Date.now() });
+    res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
+    res.json(payload);
+  } catch (err) {
+    console.error('Errore /api/municipalities/ordinances:', err);
+    res.status(502).json({ error: 'Impossibile verificare le ordinanze comunali al momento.' });
+  }
+});
+
+// ---------------- INGV REAL-TIME EARTHQUAKES (FDSNWS Event API) ----------------
+
+interface IngvFeature {
+  properties?: {
+    eventId?: number;
+    time?: string;
+    mag?: number;
+    magType?: string;
+    place?: string;
+  };
+  geometry?: {
+    coordinates?: [number, number, number];
+  };
+}
+
+const earthquakesCache = new Map<string, { items: Omit<EarthquakeEvent, 'distanceKm'>[]; fetchedAt: number }>();
+const INGV_TTL_MS = 3 * 60 * 1000;
+
+app.get('/api/earthquakes', async (req: Request, res: Response) => {
+  const rawDays = Number(req.query.days || 7);
+  const days = rawDays === 1 ? 1 : rawDays === 30 ? 30 : 7;
+  const rawMinMag = Number(req.query.minMag || 0);
+  const minMag = Number.isFinite(rawMinMag) ? Math.max(0, Math.min(6, rawMinMag)) : 0;
+  const userLat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+  const userLon = req.query.lon !== undefined ? Number(req.query.lon) : NaN;
+  const userName = String(req.query.name || '').trim();
+  const force = req.query.refresh === '1';
+
+  const cacheKey = `${days}|${minMag}`;
+
+  try {
+    let cached = earthquakesCache.get(cacheKey);
+    if (force || !cached || Date.now() - cached.fetchedAt >= INGV_TTL_MS) {
+      const startTime = new Date(Date.now() - days * 86400 * 1000).toISOString().slice(0, 19);
+      const params = new URLSearchParams({
+        format: 'geojson',
+        limit: '60',
+        orderby: 'time',
+        minlat: '35.0',
+        maxlat: '47.6',
+        minlon: '6.2',
+        maxlon: '19.0',
+        starttime: startTime,
+      });
+      if (minMag > 0) params.set('minmag', String(minMag));
+
+      const r = await fetchWithTimeout(
+        `https://webservices.ingv.it/fdsnws/event/1/query?${params.toString()}`,
+        { headers: { 'User-Agent': 'AllertaComune-PWA/1.0' } },
+        10000
+      );
+      if (!r.ok) {
+        if (r.status === 204) {
+          cached = { items: [], fetchedAt: Date.now() };
+          earthquakesCache.set(cacheKey, cached);
+        } else {
+          throw new Error(`INGV HTTP ${r.status}`);
+        }
+      } else {
+        const geo = (await r.json()) as { features?: IngvFeature[] };
+        const items: Omit<EarthquakeEvent, 'distanceKm'>[] = [];
+        for (const f of geo.features || []) {
+          const p = f.properties;
+          const coords = f.geometry?.coordinates;
+          if (!p?.eventId || !p.time || typeof p.mag !== 'number' || !coords) continue;
+          const [lon, lat, depth] = coords;
+          const [x, y] = projectLonLat(lon, lat);
+          // Append Z if INGV timestamp lacks timezone (INGV returns UTC ISO without trailing Z)
+          const isoTime = p.time.endsWith('Z') ? p.time : `${p.time}Z`;
+          items.push({
+            id: String(p.eventId),
+            time: isoTime,
+            mag: Number(p.mag.toFixed(1)),
+            magType: p.magType || 'ML',
+            place: p.place || 'Italia',
+            depthKm: Number(Math.max(0, depth || 0).toFixed(1)),
+            lat,
+            lon,
+            x: Number(x.toFixed(1)),
+            y: Number(y.toFixed(1)),
+            detailUrl: `https://terremoti.ingv.it/event/${p.eventId}`,
+          });
+        }
+        cached = { items, fetchedAt: Date.now() };
+        earthquakesCache.set(cacheKey, cached);
+      }
+    }
+
+    const hasUserCoords = Number.isFinite(userLat) && Number.isFinite(userLon);
+    const events: EarthquakeEvent[] = cached.items.map((ev) => ({
+      ...ev,
+      distanceKm: hasUserCoords ? Math.round(haversineKm(userLat, userLon, ev.lat, ev.lon)) : undefined,
+    }));
+
+    const maxMag = events.length > 0 ? Math.max(...events.map((e) => e.mag)) : null;
+    const pinCoords = hasUserCoords ? projectLonLat(userLon, userLat) : null;
+
+    const payload: EarthquakesResponse = {
+      source: 'INGV · Rete Sismica Nazionale',
+      sourceUrl: 'https://terremoti.ingv.it/',
+      days,
+      minMag,
+      viewBox: `0 0 ${MAP_W} ${MAP_H}`,
+      events,
+      maxMag,
+      municipalityPin:
+        pinCoords && userName
+          ? { name: userName, x: Number(pinCoords[0].toFixed(1)), y: Number(pinCoords[1].toFixed(1)) }
+          : null,
+      fetchedAt: new Date(cached.fetchedAt).toISOString(),
+    };
+
+    res.setHeader('Cache-Control', 'public, max-age=120, must-revalidate');
+    res.json(payload);
+  } catch (err) {
+    console.error('Errore /api/earthquakes:', err);
+    res.status(502).json({ error: 'Impossibile recuperare i dati sismici da INGV.' });
+  }
+});
+
+app.get('/healthz', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({ ok: true, service: 'italia-meteo-allerta-live' });
+});
+
+async function startServer() {
+  if (!isProduction) {
+    process.env.DISABLE_HMR = 'true';
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
+      appType: 'spa',
+    });
+
+    // When HMR is disabled behind a reverse proxy, Vite 8's /@vite/client still
+    // attempts a WebSocket connection to port 24678 and throws an uncaught error.
+    // Keep all client exports intact (updateStyle, createHotContext, etc.) while
+    // neutralizing the unused WebSocket transport.
+    app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const noopDef =
+          'const __viteNoopWs = () => ({ close() {}, send() {}, addEventListener() {}, removeEventListener() {}, readyState: 3 });\n';
+        const patched =
+          noopDef +
+          result.code
+            .replaceAll('wsTransport.connect(handlers)', 'Promise.resolve()')
+            .replaceAll('wsTransport.send(data)', 'void 0')
+            .replaceAll('ws.send(', 'ws?.send(')
+            .replaceAll('new WebSocket(', '__viteNoopWs(');
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(patched);
+      } catch (err) {
+        next(err);
+      }
+    });
+
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(
+        express.static(distPath, {
+          dotfiles: 'allow',
+          maxAge: '1h',
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('assetlinks.json')) {
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.setHeader('Cache-Control', 'public, max-age=300');
+            } else if (filePath.endsWith('privacy-policy.html') || filePath.endsWith('terms.html')) {
+              res.setHeader('Cache-Control', 'public, max-age=300');
+            }
+          },
+        })
+      );
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/') || req.path.startsWith('/.well-known/')) {
+          res.status(404).json({ error: 'Risorsa non trovata.' });
+          return;
+        }
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Italia Meteo Allerta Live server attivo su http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Avvio server fallito:', err);
+  process.exit(1);
+});

@@ -1,0 +1,42 @@
+{
+  "packageId": "it.strutturalmente.italiameteoallertalive",
+  "host": "italia-meteo-allerta-live.onrender.com",
+  "name": "Italia Meteo Allerta Live",
+  "launcherName": "Meteo Allerta",
+  "display": "standalone",
+  "themeColor": "#0B4F8C",
+  "themeColorDark": "#07264A",
+  "navigationColor": "#0B4F8C",
+  "navigationColorDark": "#07264A",
+  "navigationDividerColor": "#0B4F8C",
+  "navigationDividerColorDark": "#07264A",
+  "backgroundColor": "#F5F7FA",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://italia-meteo-allerta-live.onrender.com/pwa-512x512.png",
+  "maskableIconUrl": "https://italia-meteo-allerta-live.onrender.com/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 250,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "android"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://italia-meteo-allerta-live.onrender.com/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": true
+    }
+  },
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "orientation": "portrait-primary",
+  "minSdkVersion": 21
+}

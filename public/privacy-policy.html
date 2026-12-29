@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Informativa sulla Privacy — Italia Meteo Allerta Live</title>
+    <meta
+      name="description"
+      content="Informativa sulla privacy di Italia Meteo Allerta Live conforme al GDPR e ai requisiti Data Safety di Google Play."
+    />
+    <meta name="theme-color" content="#0B4F8C" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f5f7fa;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --brand: #0b4f8c;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b111a;
+          --card: #131b26;
+          --border: #1e293b;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --brand: #7dd3fc;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+        padding: 24px 16px 48px;
+      }
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 28px 24px;
+      }
+      header {
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 16px;
+        margin-bottom: 24px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.55rem;
+        line-height: 1.25;
+      }
+      h2 {
+        margin: 26px 0 8px;
+        font-size: 1.1rem;
+        color: var(--brand);
+      }
+      p, li {
+        font-size: 0.96rem;
+        color: var(--muted);
+      }
+      strong {
+        color: var(--text);
+      }
+      ul {
+        padding-left: 20px;
+        margin: 8px 0 12px;
+      }
+      a {
+        color: var(--brand);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .meta {
+        font-size: 0.85rem;
+        color: var(--muted);
+        margin: 0;
+      }
+      .back {
+        display: inline-block;
+        margin-top: 28px;
+        font-size: 0.9rem;
+        font-weight: 600;
+        text-decoration: none;
+        padding: 10px 16px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Informativa sulla Privacy</h1>
+        <p class="meta">
+          <strong>Italia Meteo Allerta Live</strong> · Ultimo aggiornamento: dicembre 2026
+        </p>
+      </header>
+
+      <p>
+        La presente informativa descrive le modalità con cui l’applicazione
+        <strong>Italia Meteo Allerta Live</strong> tratta i dati degli utenti ai sensi del
+        Regolamento (UE) 2016/679 (GDPR) e delle norme sulla sicurezza dei dati di Google Play.
+      </p>
+
+      <h2>1. Titolare del progetto</h2>
+      <p>
+        <strong>Ing. Davide Bellegoni · Strutturalmente Ingegneria</strong><br />
+        Progetto civico gratuito e indipendente, privo di pubblicità e senza fini commerciali.<br />
+        Contatto email: <a href="mailto:strutturalmenteing@gmail.com">strutturalmenteing@gmail.com</a>
+      </p>
+
+      <h2>2. Dati raccolti e finalità</h2>
+      <ul>
+        <li>
+          <strong>Nessun account e nessun dato personale identificativo:</strong>
+          l’app non richiede registrazione, login, nome, email, numero di telefono o dati di pagamento.
+        </li>
+        <li>
+          <strong>Nessun tracciamento e nessuna pubblicità:</strong>
+          l’app non include SDK pubblicitari, cookie di profilazione, analisi comportamentali o rivendita di dati a terzi.
+        </li>
+        <li>
+          <strong>Comuni salvati e preferenze locali:</strong>
+          l’elenco dei comuni monitorati, il tema grafico (chiaro/scuro) e le preferenze di avviso vengono salvati
+          esclusivamente nella memoria locale del dispositivo (<code>localStorage</code>) e non vengono trasmessi ad alcun database centrale.
+        </li>
+        <li>
+          <strong>Posizione geografica (facoltativa e temporanea):</strong>
+          solo se l’utente tocca esplicitamente il pulsante di geolocalizzazione (GPS), il dispositivo fornisce le coordinate
+          in modalità singola («una tantum») al solo scopo di individuare il comune corrispondente tramite il servizio di
+          geocodifica inversa OpenStreetMap Nominatim. La posizione non viene tracciata in background, non viene memorizzata su server
+          e non viene condivisa per fini diversi da tale ricerca.
+        </li>
+        <li>
+          <strong>Notifiche locali:</strong>
+          eventuali avvisi di variazione del livello di allerta vengono generati dal dispositivo secondo le preferenze scelte dall’utente.
+          Le impostazioni delle notifiche possono essere disattivate in qualsiasi momento dall’app o dalle impostazioni di sistema Android.
+        </li>
+      </ul>
+
+      <h2>3. Servizi e fonti Open Data di terze parti</h2>
+      <p>
+        Per visualizzare bollettini, previsioni meteo, mappe, stazioni e sismi, l’applicazione effettua richieste tecniche
+        tramite server proxy verso sorgenti pubbliche esterne (che possono ricevere il normale indirizzo IP tecnico della connessione HTTP
+        necessario alla risposta):
+      </p>
+      <ul>
+        <li>Dipartimento della Protezione Civile (bollettini e zone di criticità)</li>
+        <li>INGV — Istituto Nazionale di Geofisica e Vulcanologia (eventi sismici)</li>
+        <li>Open-Meteo (previsioni meteo orarie e giornaliere, uso non commerciale)</li>
+        <li>MeteoAlarm / EUMETNET (segnalazioni meteo europee)</li>
+        <li>Reti regionali ufficiali (Meteo 3R, ARPAL Liguria, ARPA Piemonte, CF VdA, ARPA Lombardia, ARPAE ER, PC FVG, Meteotrentino, ODH BZ)</li>
+        <li>Italia Meteo Network (stazioni meteo volontarie CC BY 4.0)</li>
+        <li>OpenStreetMap / Nominatim e IndicePA (geolocalizzazione inversa e recapiti istituzionali)</li>
+      </ul>
+
+      <h2>4. Conservazione e cancellazione dei dati</h2>
+      <p>
+        Poiché l’app non crea profili utente né conserva dati personali su server, l’utente può cancellare in ogni momento
+        tutti i propri comuni salvati e le preferenze rimuovendo i dati dell’app dalle impostazioni del dispositivo oppure
+        disinstallando l’applicazione.
+      </p>
+
+      <h2>5. Sicurezza</h2>
+      <p>
+        Tutte le comunicazioni tra l’applicazione e i servizi avvengono su protocollo cifrato <strong>HTTPS</strong>.
+      </p>
+
+      <h2>6. Minori</h2>
+      <p>
+        L’applicazione offre contenuti informativi meteo e di protezione civile adatti a un pubblico generale e non raccoglie
+        consapevolmente dati personali di minori.
+      </p>
+
+      <h2>7. Modifiche e contatti</h2>
+      <p>
+        Eventuali aggiornamenti alla presente informativa saranno pubblicati su questa pagina con la data di revisione.
+        Per domande o richieste relative alla privacy è possibile scrivere a
+        <a href="mailto:strutturalmenteing@gmail.com">strutturalmenteing@gmail.com</a>.
+      </p>
+
+      <a class="back" href="/">← Torna all’applicazione</a>
+    </main>
+  </body>
+</html>
