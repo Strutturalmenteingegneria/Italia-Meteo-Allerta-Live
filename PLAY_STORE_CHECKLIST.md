@@ -76,7 +76,7 @@ Cosa trovi nell’app:
 • Terremoti INGV in tempo reale con distanza dal tuo comune.
 • Ordinanze e recapiti comunali quando presenti allerte attive, più la sezione Info con norme di comportamento e legenda completa.
 
-Progetto civico gratuito sviluppato da Ing. Davide Bellegoni · Strutturalmente Ingegneria · Volontario di Protezione Civile.
+Progetto civico gratuito sviluppato da Ing. Davide Bellegoni · Strutturalmente Ingegneria.
 
 ⚠️ AVVISO NON ISTITUZIONALE
 Questa applicazione è un progetto indipendente e NON è affiliata, patrocinata né gestita dal Dipartimento della Protezione Civile, da Regioni, Comuni o altri enti governativi. Non sostituisce i bollettini ufficiali né le comunicazioni delle autorità. In caso di emergenza chiama sempre il 112.

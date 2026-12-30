@@ -153,7 +153,7 @@ export function InfoView({ activeMunicipality, activeStatus }: InfoViewProps) {
               Informazioni e guide
             </h1>
             <p className="mt-2 text-sm sm:text-[15px] leading-relaxed text-sky-50 font-medium">
-              Un progetto civico gratuito sviluppato da Ing. Davide Bellegoni · Strutturalmente Ingegneria · Volontario di Protezione Civile.
+              Un progetto civico gratuito sviluppato da Ing. Davide Bellegoni · Strutturalmente Ingegneria.
             </p>
             <p className="mt-2.5 text-xs leading-relaxed text-sky-100/85">
               Applicazione indipendente senza pubblicità né scopi commerciali, pensata per consultare rapidamente allerte ufficiali, sensori regionali, ordinanze comunali e sismi vicino a casa. Non è uno strumento istituzionale e non sostituisce i canali ufficiali di Protezione Civile.

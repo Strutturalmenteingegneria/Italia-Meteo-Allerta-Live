@@ -403,11 +403,11 @@ export default function App() {
 
               <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center p-6 sm:p-10">
                 <div className="lg:col-span-7 min-w-0">
-                  <p className="text-xs font-medium text-sky-200">
-                    Dipartimento della Protezione Civile · MeteoAlarm · Open-Meteo
+                  <p className="text-xs sm:text-sm font-semibold text-amber-200 tracking-wide">
+                    App indipendente e NON UFFICIALE. Non sostituisce gli enti preposti.
                   </p>
                   <h1 className="mt-2.5 text-3xl sm:text-4xl lg:text-[2.6rem] font-bold tracking-tight text-white leading-[1.12] text-balance">
-                    Meteo e allerte di Protezione Civile per il tuo comune.
+                    Previsioni meteo e allerte per il tuo Comune.
                   </h1>
                   <p className="mt-3.5 text-sm sm:text-base text-sky-100/90 leading-relaxed max-w-xl">
                     Inserisci un comune italiano per visualizzare la mappa della tua regione colorata in base all’allerta attiva, consultare i bollettini e ricevere notifiche push.
@@ -612,7 +612,7 @@ export default function App() {
 
           <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <p className="font-medium text-slate-700 dark:text-slate-300">
-              Sviluppata da Strutturalmente Ingegneria - Ing Davide Bellegoni - Volontario di Protezione Civile
+              Sviluppata da Strutturalmente Ingegneria · Ing. Davide Bellegoni
             </p>
             <p className="shrink-0">
               Fonti: DPC · MeteoAlarm · INGV · Portali Regionali · Open-Meteo

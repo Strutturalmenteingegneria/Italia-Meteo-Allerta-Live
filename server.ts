@@ -3787,6 +3787,18 @@ app.get('/healthz', (_req: Request, res: Response) => {
   res.status(200).json({ ok: true, service: 'italia-meteo-allerta-live' });
 });
 
+app.get('/download/play-store-grafiche.zip', (_req: Request, res: Response) => {
+  const zipPath = path.resolve(__dirname, 'store', 'play-store-grafiche.zip');
+  if (!fs.existsSync(zipPath)) {
+    res.status(404).json({ error: 'Pacchetto grafiche non disponibile.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="italia-meteo-play-store-grafiche.zip"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(zipPath);
+});
+
 async function startServer() {
   if (!isProduction) {
     process.env.DISABLE_HMR = 'true';
