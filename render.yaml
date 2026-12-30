@@ -12,3 +12,5 @@ services:
         value: production
       - key: DISABLE_HMR
         value: "true"
+      - key: NODE_VERSION
+        value: "22"
