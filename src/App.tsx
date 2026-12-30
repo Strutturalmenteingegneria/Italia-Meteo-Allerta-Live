@@ -11,7 +11,6 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { registerSW } from 'virtual:pwa-register';
 import { ItalyAlertMap } from './components/ItalyAlertMap';
 import { OverviewView } from './components/OverviewView';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -65,9 +64,27 @@ function loadSavedMunicipalities(): SavedMunicipality[] {
   }
 }
 
+const VALID_TABS: ReadonlySet<ActiveTab> = new Set([
+  'panoramica',
+  'allerte',
+  'terremoti',
+  'comuni',
+  'notifiche',
+  'info',
+]);
+
+function getInitialTab(): ActiveTab {
+  try {
+    const t = new URLSearchParams(window.location.search).get('tab') as ActiveTab | null;
+    return t && VALID_TABS.has(t) ? t : 'panoramica';
+  } catch {
+    return 'panoramica';
+  }
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
-  const [tab, setTab] = useState<ActiveTab>('panoramica');
+  const [tab, setTab] = useState<ActiveTab>(getInitialTab);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY) as ThemeMode | null;
@@ -112,11 +129,6 @@ export default function App() {
     sendTestNotification,
     evaluateStatusForNotifications,
   } = useNotifications();
-
-  // Register PWA service worker once
-  useEffect(() => {
-    registerSW({ immediate: true });
-  }, []);
 
   // Theme application synced with Tailwind v4 @custom-variant dark
   useEffect(() => {

@@ -11,6 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: 'script',
         includeAssets: [
           'apple-touch-icon.png',
           'pwa-192x192.png',
@@ -24,11 +25,41 @@ export default defineConfig(() => {
           theme_color: '#0B4F8C',
           background_color: '#F5F7FA',
           display: 'standalone',
+          display_override: ['standalone', 'minimal-ui'],
           orientation: 'portrait-primary',
           lang: 'it',
+          dir: 'ltr',
           start_url: '/',
           scope: '/',
+          prefer_related_applications: false,
+          launch_handler: {
+            client_mode: 'focus-existing',
+          },
+          handle_links: 'preferred',
           categories: ['weather', 'utilities'],
+          shortcuts: [
+            {
+              name: 'Allerte nazionali',
+              short_name: 'Allerte',
+              description: 'Apri il riepilogo nazionale delle allerte DPC',
+              url: '/?tab=allerte',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Terremoti INGV',
+              short_name: 'Sismi',
+              description: 'Controlla gli ultimi eventi sismici INGV',
+              url: '/?tab=terremoti',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'I miei comuni',
+              short_name: 'Comuni',
+              description: 'Gestisci i comuni salvati e monitorati',
+              url: '/?tab=comuni',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
