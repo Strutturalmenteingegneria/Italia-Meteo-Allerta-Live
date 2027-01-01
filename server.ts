@@ -849,6 +849,128 @@ async function loadDpcBulletin(forceRefresh = false): Promise<CachedBulletin> {
   return bulletinInFlight;
 }
 
+function getRomeYmd(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Rome',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) map[p.type] = p.value;
+  return `${map.year}${map.month}${map.day}`;
+}
+
+function formatYmdIso(ymd: string): string {
+  if (!/^\d{8}$/.test(ymd)) return ymd;
+  return `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+}
+
+function diffCalendarDaysYmd(fromYmd: string, toYmd: string): number {
+  if (!/^\d{8}$/.test(fromYmd) || !/^\d{8}$/.test(toYmd)) return 0;
+  const fromMs = Date.UTC(
+    Number(fromYmd.slice(0, 4)),
+    Number(fromYmd.slice(4, 6)) - 1,
+    Number(fromYmd.slice(6, 8))
+  );
+  const toMs = Date.UTC(
+    Number(toYmd.slice(0, 4)),
+    Number(toYmd.slice(4, 6)) - 1,
+    Number(toYmd.slice(6, 8))
+  );
+  return Math.round((toMs - fromMs) / 86_400_000);
+}
+
+const EMPTY_ZONE_MAP = new Map<string, ParsedGeoZone>();
+
+/**
+ * DPC publishes one bulletin per afternoon (e.g. `20261231_1410`), where:
+ *   - `*_today.json`    = validity for the issuance day (YYYY-MM-DD of timestamp)
+ *   - `*_tomorrow.json` = validity for the next day (issuance day + 1)
+ * When viewed the next morning (offset === 1 in Europe/Rome) before the new
+ * afternoon bulletin is issued, yesterday's `tomorrow` forecast IS actually TODAY,
+ * and tomorrow's bulletin is pending publication.
+ */
+function resolveEffectiveBulletin(bulletin: CachedBulletin) {
+  const bulletinYmd = bulletin.meta.timestamp.slice(0, 8);
+  const todayYmd = getRomeYmd();
+  const effectiveDate = formatYmdIso(todayYmd);
+  const offset = diffCalendarDaysYmd(bulletinYmd, todayYmd);
+
+  if (offset === 1) {
+    return {
+      offset,
+      effectiveDate,
+      meta: {
+        ...bulletin.meta,
+        todaySummary: bulletin.meta.tomorrowSummary,
+        tomorrowSummary: [],
+        mapTodayUrl: `/api/alerts/map/today?ts=${encodeURIComponent(bulletin.meta.timestamp)}&d=${todayYmd}`,
+        mapTomorrowUrl: `/api/alerts/map/tomorrow?ts=${encodeURIComponent(bulletin.meta.timestamp)}&d=${todayYmd}`,
+        effectiveDate,
+        rolledOverFromYesterday: true,
+        tomorrowPending: true,
+      } satisfies BulletinMeta,
+      todayZones: bulletin.tomorrowZones,
+      tomorrowZones: [] as ParsedGeoZone[],
+      todayPaths: bulletin.tomorrowPaths,
+      tomorrowPaths: [] as MapZonePath[],
+      todayFeatures: bulletin.tomorrowFeatures,
+      tomorrowFeatures: [] as RawGeoFeature[],
+      comuneToTodayZone: bulletin.comuneToTomorrowZone,
+      comuneToTomorrowZone: EMPTY_ZONE_MAP,
+      tomorrowPending: true,
+      todayPending: false,
+    };
+  }
+
+  if (offset >= 2) {
+    return {
+      offset,
+      effectiveDate,
+      meta: {
+        ...bulletin.meta,
+        todaySummary: [],
+        tomorrowSummary: [],
+        effectiveDate,
+        rolledOverFromYesterday: false,
+        tomorrowPending: true,
+      } satisfies BulletinMeta,
+      todayZones: [] as ParsedGeoZone[],
+      tomorrowZones: [] as ParsedGeoZone[],
+      todayPaths: [] as MapZonePath[],
+      tomorrowPaths: [] as MapZonePath[],
+      todayFeatures: [] as RawGeoFeature[],
+      tomorrowFeatures: [] as RawGeoFeature[],
+      comuneToTodayZone: EMPTY_ZONE_MAP,
+      comuneToTomorrowZone: EMPTY_ZONE_MAP,
+      tomorrowPending: true,
+      todayPending: true,
+    };
+  }
+
+  return {
+    offset,
+    effectiveDate,
+    meta: {
+      ...bulletin.meta,
+      effectiveDate,
+      rolledOverFromYesterday: false,
+      tomorrowPending: false,
+    } satisfies BulletinMeta,
+    todayZones: bulletin.todayZones,
+    tomorrowZones: bulletin.tomorrowZones,
+    todayPaths: bulletin.todayPaths,
+    tomorrowPaths: bulletin.tomorrowPaths,
+    todayFeatures: bulletin.todayFeatures,
+    tomorrowFeatures: bulletin.tomorrowFeatures,
+    comuneToTodayZone: bulletin.comuneToTodayZone,
+    comuneToTomorrowZone: bulletin.comuneToTomorrowZone,
+    tomorrowPending: false,
+    todayPending: false,
+  };
+}
+
 function extractXmlTag(block: string, tag: string): string {
   const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i');
   const m = block.match(regex);
@@ -1349,7 +1471,15 @@ app.get('/api/comuni/search', async (req: Request, res: Response) => {
       seen.add(dedupeKey);
 
       const matchedZone = bulletin
-        ? findZoneForMunicipality(item.name, bulletin.comuneToTodayZone, bulletin.todayZones, region)
+        ? (() => {
+            const eff = resolveEffectiveBulletin(bulletin);
+            return findZoneForMunicipality(
+              item.name,
+              eff.todayPending ? bulletin.comuneToTodayZone : eff.comuneToTodayZone,
+              eff.todayPending ? bulletin.todayZones : eff.todayZones,
+              region
+            );
+          })()
         : undefined;
 
       results.push({
@@ -1583,22 +1713,28 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
       isEmiliaRomagna ? loadEmiliaRomagnaAlert() : Promise.resolve(null),
     ]);
 
-    const todayZone = findZoneForMunicipality(
-      name,
-      bulletin.comuneToTodayZone,
-      bulletin.todayZones,
-      region,
-      { lat, lon },
-      bulletin.todayFeatures
-    );
-    const tomorrowZone = findZoneForMunicipality(
-      name,
-      bulletin.comuneToTomorrowZone,
-      bulletin.tomorrowZones,
-      region,
-      { lat, lon },
-      bulletin.tomorrowFeatures
-    );
+    const eff = resolveEffectiveBulletin(bulletin);
+
+    const todayZone = eff.todayPending
+      ? undefined
+      : findZoneForMunicipality(
+          name,
+          eff.comuneToTodayZone,
+          eff.todayZones,
+          region,
+          { lat, lon },
+          eff.todayFeatures
+        );
+    const tomorrowZone = eff.tomorrowPending
+      ? undefined
+      : findZoneForMunicipality(
+          name,
+          eff.comuneToTomorrowZone,
+          eff.tomorrowZones,
+          region,
+          { lat, lon },
+          eff.tomorrowFeatures
+        );
 
     const effectiveRegion =
       region && region !== 'Italia'
@@ -1636,7 +1772,7 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
         lat,
         lon,
       },
-      bulletin: bulletin.meta,
+      bulletin: eff.meta,
       dpcToday: toZoneRisks(todayZone),
       dpcTomorrow: toZoneRisks(tomorrowZone),
       meteoAlarmWarnings,
@@ -1685,15 +1821,17 @@ app.get('/api/alerts/national', async (req: Request, res: Response) => {
       return counts;
     };
 
+    const eff = resolveEffectiveBulletin(bulletin);
+
     const payload: NationalAlertsResponse = {
-      bulletin: bulletin.meta,
-      todayAlerts: formatZones(bulletin.todayZones),
-      tomorrowAlerts: formatZones(bulletin.tomorrowZones),
+      bulletin: eff.meta,
+      todayAlerts: formatZones(eff.todayZones),
+      tomorrowAlerts: formatZones(eff.tomorrowZones),
       meteoAlarmWarnings,
       stats: {
-        todayCounts: countLevels(bulletin.todayZones),
-        tomorrowCounts: countLevels(bulletin.tomorrowZones),
-        totalZones: bulletin.todayZones.length,
+        todayCounts: countLevels(eff.todayZones),
+        tomorrowCounts: countLevels(eff.tomorrowZones),
+        totalZones: eff.todayZones.length || bulletin.todayZones.length,
       },
       regionalPortals: REGIONAL_PORTALS,
       fetchedAt: new Date().toISOString(),
@@ -1710,12 +1848,33 @@ app.get('/api/alerts/map-vector/:day', async (req: Request, res: Response) => {
   const day: 'today' | 'tomorrow' = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
   try {
     const bulletin = await loadDpcBulletin();
+    const eff = resolveEffectiveBulletin(bulletin);
+    const isPending = day === 'tomorrow' ? eff.tomorrowPending : eff.todayPending;
+
+    if (isPending) {
+      const payload: NationalMapResponse = {
+        timestamp: bulletin.meta.timestamp,
+        name: eff.meta.name,
+        day,
+        viewBox: `0 0 ${MAP_W} ${MAP_H}`,
+        zones: [],
+        pending: true,
+        message:
+          day === 'tomorrow'
+            ? 'Bollettino di domani non ancora emesso (atteso nel pomeriggio).'
+            : 'Bollettino di oggi non ancora aggiornato.',
+      };
+      res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+      res.json(payload);
+      return;
+    }
+
     const payload: NationalMapResponse = {
       timestamp: bulletin.meta.timestamp,
-      name: bulletin.meta.name,
+      name: eff.meta.name,
       day,
       viewBox: `0 0 ${MAP_W} ${MAP_H}`,
-      zones: day === 'tomorrow' ? bulletin.tomorrowPaths : bulletin.todayPaths,
+      zones: day === 'tomorrow' ? eff.tomorrowPaths : eff.todayPaths,
     };
     res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
     res.json(payload);
@@ -1735,8 +1894,29 @@ app.get('/api/alerts/region-map/:day', async (req: Request, res: Response) => {
 
   try {
     const bulletin = await loadDpcBulletin();
+    const eff = resolveEffectiveBulletin(bulletin);
     const canonicalRegion = canonicalizeRegionName(region);
-    const cacheKey = `${day}|${normalizeText(canonicalRegion)}`;
+    const isPending = day === 'tomorrow' ? eff.tomorrowPending : eff.todayPending;
+
+    if (isPending) {
+      const payload: NationalMapResponse = {
+        timestamp: bulletin.meta.timestamp,
+        name: `${canonicalRegion} · ${eff.meta.name}`,
+        day,
+        viewBox: `0 0 ${MAP_W} ${MAP_H}`,
+        zones: [],
+        pending: true,
+        message:
+          day === 'tomorrow'
+            ? 'Bollettino di domani non ancora emesso (atteso nel pomeriggio).'
+            : 'Bollettino di oggi non ancora aggiornato.',
+      };
+      res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
+      res.json(payload);
+      return;
+    }
+
+    const cacheKey = `${eff.effectiveDate}|${day}|${normalizeText(canonicalRegion)}`;
     const cached = bulletin.regionMapCache.get(cacheKey);
     if (cached) {
       res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
@@ -1745,14 +1925,14 @@ app.get('/api/alerts/region-map/:day', async (req: Request, res: Response) => {
     }
 
     const built = buildRegionalMap(
-      day === 'tomorrow' ? bulletin.tomorrowFeatures : bulletin.todayFeatures,
-      day === 'tomorrow' ? bulletin.tomorrowZones : bulletin.todayZones,
+      day === 'tomorrow' ? eff.tomorrowFeatures : eff.todayFeatures,
+      day === 'tomorrow' ? eff.tomorrowZones : eff.todayZones,
       canonicalRegion
     );
 
     const payload: NationalMapResponse = {
       timestamp: bulletin.meta.timestamp,
-      name: `${canonicalRegion} · ${bulletin.meta.name}`,
+      name: `${canonicalRegion} · ${eff.meta.name}`,
       day,
       viewBox: built.viewBox,
       zones: built.zones,
@@ -1771,7 +1951,12 @@ app.get('/api/alerts/map/:day', async (req: Request, res: Response) => {
   const day = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
   try {
     const bulletin = await loadDpcBulletin();
-    const suffix = day === 'tomorrow' ? 'domani' : 'oggi';
+    const eff = resolveEffectiveBulletin(bulletin);
+    if ((day === 'tomorrow' && eff.tomorrowPending) || (day === 'today' && eff.todayPending)) {
+      res.status(404).send('Bollettino non ancora disponibile');
+      return;
+    }
+    const suffix = day === 'tomorrow' || eff.offset === 1 ? 'domani' : 'oggi';
     const url = `${DPC_RAW_BASE}/files/preview/${bulletin.meta.timestamp}_${suffix}.png`;
     const imgRes = await fetchWithTimeout(url, undefined, 10000);
     if (!imgRes.ok) {

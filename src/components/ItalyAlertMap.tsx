@@ -15,10 +15,10 @@ interface ItalyAlertMapProps {
 }
 
 const FILL_COLORS: Record<AlertLevel, { light: string; dark: string }> = {
-  green: { light: '#4ADE80', dark: '#15803D' },
-  yellow: { light: '#FACC15', dark: '#EAB308' },
-  orange: { light: '#FB923C', dark: '#EA580C' },
-  red: { light: '#F87171', dark: '#DC2626' },
+  green: { light: '#4ADE80', dark: '#16A34A' },
+  yellow: { light: '#FFEE00', dark: '#EEDC00' },
+  orange: { light: '#F97316', dark: '#EA580C' },
+  red: { light: '#EF4444', dark: '#DC2626' },
 };
 
 const MAP_CLIENT_CACHE = new Map<string, { data: NationalMapResponse; fetchedAt: number }>();
@@ -114,6 +114,16 @@ export function ItalyAlertMap({
     );
   }
 
+  if (activeMapData?.pending) {
+    return (
+      <div className={`w-full flex flex-col items-center justify-center gap-1.5 text-center px-4 ${region ? 'min-h-[150px]' : 'min-h-[260px]'} ${onDarkSurface ? 'text-sky-100/85' : 'text-slate-600 dark:text-slate-400'}`}>
+        <span className="text-xs font-medium">
+          {activeMapData.message || 'Bollettino non ancora disponibile.'}
+        </span>
+      </div>
+    );
+  }
+
   if (error || !activeMapData || activeMapData.zones.length === 0) {
     return (
       <div className={`w-full flex items-center justify-center text-xs px-4 text-center ${region ? 'min-h-[160px]' : 'min-h-[280px]'} ${onDarkSurface ? 'text-sky-100/75' : 'text-slate-500 dark:text-slate-400'}`}>
@@ -172,7 +182,11 @@ export function ItalyAlertMap({
                   fill: onDarkSurface
                     ? colors.light
                     : `var(--zone-fill-${zone.overallLevel}, ${colors.light})`,
-                  opacity: normHighlight && !isHighlighted && !isSelected ? 0.62 : 1,
+                  opacity: normHighlight && !isHighlighted && !isSelected
+                    ? onDarkSurface
+                      ? 0.78
+                      : 0.62
+                    : 1,
                   stroke: isHighlighted
                     ? onDarkSurface
                       ? '#FFFFFF'

@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  Clock,
   CloudRain,
   Droplets,
   ExternalLink,
@@ -50,11 +51,11 @@ const HERO_THEMES: Record<
     labelColor: 'text-emerald-100',
   },
   yellow: {
-    bg: 'bg-gradient-to-br from-[#713F12] via-[#A16207] to-[#1E3A5F]',
-    glow: 'radial-gradient(520px 320px at 88% 18%, rgba(250, 204, 21, 0.3), transparent 70%)',
-    border: 'border-amber-600/45 dark:border-amber-400/35',
-    iconColor: 'text-amber-200',
-    labelColor: 'text-amber-100',
+    bg: 'bg-gradient-to-br from-[#6E6000] via-[#857500] to-[#2D3A4B]',
+    glow: 'radial-gradient(520px 320px at 88% 18%, rgba(255, 238, 0, 0.28), transparent 70%)',
+    border: 'border-yellow-500/50 dark:border-yellow-400/40',
+    iconColor: 'text-yellow-200',
+    labelColor: 'text-yellow-100',
   },
   orange: {
     bg: 'bg-gradient-to-br from-[#7C2D12] via-[#C2410C] to-[#1E293B]',
@@ -74,7 +75,7 @@ const HERO_THEMES: Record<
 
 const ON_DARK_LEVEL_TEXT: Record<AlertLevel, string> = {
   green: 'text-emerald-200',
-  yellow: 'text-amber-200',
+  yellow: 'text-yellow-200',
   orange: 'text-orange-200',
   red: 'text-red-200',
 };
@@ -130,6 +131,8 @@ export function OverviewView({
   const [expandedDay, setExpandedDay] = useState<string | null>(null);
   const [showGuidance, setShowGuidance] = useState(false);
 
+  const isTomorrowPending =
+    selectedDay === 'tomorrow' && Boolean(status?.bulletin.tomorrowPending);
   const activeLevel: AlertLevel =
     selectedDay === 'today'
       ? status?.highestLevelToday ?? 'green'
@@ -241,14 +244,20 @@ export function OverviewView({
                     {activeMunicipality.name}
                   </h1>
                   <p className={`mt-1 inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold ${heroTheme.labelColor}`}>
-                    {activeLevel === 'green' ? (
+                    {isTomorrowPending ? (
+                      <Clock className={`w-4 h-4 shrink-0 ${heroTheme.iconColor}`} />
+                    ) : activeLevel === 'green' ? (
                       <CheckCircle2 className={`w-4 h-4 shrink-0 ${heroTheme.iconColor}`} />
                     ) : activeLevel === 'red' ? (
                       <ShieldAlert className={`w-4 h-4 shrink-0 ${heroTheme.iconColor}`} />
                     ) : (
                       <AlertTriangle className={`w-4 h-4 shrink-0 ${heroTheme.iconColor}`} />
                     )}
-                    <span>{activeMeta.title}</span>
+                    <span>
+                      {isTomorrowPending
+                        ? 'In attesa del bollettino di domani'
+                        : activeMeta.title}
+                    </span>
                   </p>
                 </div>
 
@@ -319,12 +328,12 @@ export function OverviewView({
                   )}
                 </div>
 
-                <div className="col-span-6 sm:col-span-6 rounded-2xl bg-slate-950/20 border border-white/15 backdrop-blur-sm p-2 sm:p-3 flex flex-col items-center justify-center">
+                <div className="col-span-6 sm:col-span-6 rounded-2xl bg-slate-950/55 border border-white/15 backdrop-blur-sm p-2 sm:p-3 flex flex-col items-center justify-center">
                   <ItalyAlertMap
                     day={selectedDay}
                     region={status?.municipality.region || activeMunicipality.region}
                     highlightZone={activeZone?.zoneName}
-                    refreshToken={status?.bulletin.timestamp}
+                    refreshToken={`${status?.bulletin.timestamp || ''}|${status?.bulletin.effectiveDate || ''}`}
                     onDarkSurface
                     compact
                     hideLegend
@@ -337,7 +346,7 @@ export function OverviewView({
                 <div className="h-14 rounded-xl bg-white/10 animate-pulse" />
               ) : (
                 <>
-                  {activeZone && (
+                  {activeZone ? (
                     <div className="pt-3 border-t border-white/15 grid grid-cols-3 gap-2">
                       {[
                         { key: 'idraulico', title: 'Idraulico', icon: Droplets, data: activeZone.idraulico },
@@ -350,7 +359,7 @@ export function OverviewView({
                             : data.level === 'orange'
                               ? 'bg-orange-400'
                               : data.level === 'yellow'
-                                ? 'bg-amber-300'
+                                ? 'bg-yellow-300'
                                 : 'bg-emerald-300';
                         return (
                           <div
@@ -369,7 +378,12 @@ export function OverviewView({
                         );
                       })}
                     </div>
-                  )}
+                  ) : isTomorrowPending ? (
+                    <div className="pt-3 border-t border-white/15 text-xs text-white/85 flex items-center gap-2">
+                      <Clock className="w-3.5 h-3.5 shrink-0 text-white/75" />
+                      <span>Bollettino di domani atteso nel pomeriggio.</span>
+                    </div>
+                  ) : null}
 
                   {/* Official Emilia-Romagna regional API block (when applicable) */}
                   {status?.emiliaRomagna && erLevels && Object.keys(erLevels).length > 0 && (
@@ -408,6 +422,9 @@ export function OverviewView({
                     <div className="pt-2.5 border-t border-white/15 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] text-white/75">
                       <span className="tabular-nums truncate">
                         Bollettino {formatTimeIt(status.bulletin.publishedAt)}
+                        {status.bulletin.rolledOverFromYesterday && selectedDay === 'today'
+                          ? ' · valido per oggi'
+                          : ''}
                       </span>
                       <div className="flex items-center gap-3 font-medium text-white/90 shrink-0">
                         <a
@@ -578,7 +595,9 @@ export function OverviewView({
                   Comportamenti consigliati
                 </h2>
                 <p className="mt-0.5 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
-                  Norme di autoprotezione · {activeMeta.title}
+                  {isTomorrowPending
+                    ? 'Norme generali di autoprotezione'
+                    : `Norme di autoprotezione · ${activeMeta.title}`}
                 </p>
               </div>
               <ChevronDown

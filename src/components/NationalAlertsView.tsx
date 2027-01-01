@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   ExternalLink,
   FileText,
   Maximize2,
@@ -25,8 +26,11 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
   const [levelFilter, setLevelFilter] = useState<'all' | AlertLevel>('all');
   const [zoomMap, setZoomMap] = useState(false);
 
+  const isTomorrowPending =
+    day === 'tomorrow' && Boolean(data?.bulletin.tomorrowPending);
   const zones = day === 'today' ? data?.todayAlerts ?? [] : data?.tomorrowAlerts ?? [];
   const counts = day === 'today' ? data?.stats.todayCounts : data?.stats.tomorrowCounts;
+  const mapRefreshToken = `${data?.bulletin.timestamp || ''}|${data?.bulletin.effectiveDate || ''}`;
 
   const filteredZones = useMemo(
     () => (levelFilter === 'all' ? zones : zones.filter((z) => z.overallLevel === levelFilter)),
@@ -55,6 +59,7 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
             {data?.bulletin.name || 'Bollettino ufficiale del Dipartimento della Protezione Civile'}
+            {data?.bulletin.rolledOverFromYesterday ? ' · valido per oggi' : ''}
           </p>
         </div>
 
@@ -103,7 +108,12 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
       )}
 
       {/* National zone count summary */}
-      {counts && (
+      {isTomorrowPending ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131B26] px-5 py-4 flex items-center gap-3 text-sm text-slate-700 dark:text-slate-300 civic-card">
+          <Clock className="w-5 h-5 text-[#0B4F8C] dark:text-sky-400 shrink-0" />
+          <span>Bollettino di domani non ancora emesso (atteso nel pomeriggio).</span>
+        </div>
+      ) : counts ? (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {(['red', 'orange', 'yellow', 'green'] as AlertLevel[]).map((lv) => {
             const meta = ALERT_META[lv];
@@ -123,7 +133,7 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
             );
           })}
         </div>
-      )}
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Official DPC preview map */}
@@ -148,11 +158,11 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
           </div>
 
           <div className="bg-slate-50 dark:bg-slate-900/60 p-4 flex items-center justify-center min-h-[360px]">
-            <ItalyAlertMap day={day} refreshToken={data?.bulletin.timestamp} />
+            <ItalyAlertMap day={day} refreshToken={mapRefreshToken} />
           </div>
 
           <div className="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-4 text-xs font-medium">
-            {activePdf && (
+            {activePdf && !isTomorrowPending && (
               <a
                 href={activePdf}
                 target="_blank"
@@ -216,10 +226,21 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
               </div>
             ) : groupedByRegion.length === 0 ? (
               <div className="py-10 text-center">
-                <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
-                <p className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-200">
-                  Nessuna zona in allerta per il filtro selezionato.
-                </p>
+                {isTomorrowPending ? (
+                  <>
+                    <Clock className="w-8 h-8 text-[#0B4F8C] dark:text-sky-400 mx-auto" />
+                    <p className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-200">
+                      Bollettino di domani non ancora emesso (atteso nel pomeriggio).
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+                    <p className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-200">
+                      Nessuna zona in allerta per il filtro selezionato.
+                    </p>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-5">
@@ -365,7 +386,7 @@ export function NationalAlertsView({ data, loading, error, onRefresh }: National
             <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-3">
               Mappa di criticità ({day === 'today' ? 'oggi' : 'domani'}) — {data?.bulletin.name}
             </p>
-            <ItalyAlertMap day={day} refreshToken={data?.bulletin.timestamp} expanded />
+            <ItalyAlertMap day={day} refreshToken={mapRefreshToken} expanded />
           </div>
         </div>
       )}

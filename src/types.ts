@@ -134,6 +134,9 @@ export interface BulletinMeta {
   mapTodayUrl: string;
   mapTomorrowUrl: string;
   sourceUrl: string;
+  effectiveDate?: string;
+  rolledOverFromYesterday?: boolean;
+  tomorrowPending?: boolean;
 }
 
 export interface MunicipalityStatusResponse {
@@ -198,6 +201,8 @@ export interface NationalMapResponse {
   day: 'today' | 'tomorrow';
   viewBox: string;
   zones: MapZonePath[];
+  pending?: boolean;
+  message?: string;
 }
 
 export interface NotificationSettings {

@@ -10,14 +10,14 @@
 
 :root {
   --zone-fill-green: #4ade80;
-  --zone-fill-yellow: #facc15;
-  --zone-fill-orange: #fb923c;
+  --zone-fill-yellow: #ffee00;
+  --zone-fill-orange: #f97316;
   --zone-fill-red: #ef4444;
 }
 
 .dark {
   --zone-fill-green: #16a34a;
-  --zone-fill-yellow: #eab308;
+  --zone-fill-yellow: #eedc00;
   --zone-fill-orange: #ea580c;
   --zone-fill-red: #dc2626;
 }
