@@ -51,8 +51,8 @@ const HERO_THEMES: Record<
     labelColor: 'text-emerald-100',
   },
   yellow: {
-    bg: 'bg-gradient-to-br from-[#6E6000] via-[#857500] to-[#2D3A4B]',
-    glow: 'radial-gradient(520px 320px at 88% 18%, rgba(255, 238, 0, 0.28), transparent 70%)',
+    bg: 'bg-gradient-to-br from-[#7A6300] via-[#947800] to-[#24303F]',
+    glow: 'radial-gradient(520px 320px at 88% 18%, rgba(250, 224, 30, 0.24), transparent 70%)',
     border: 'border-yellow-500/50 dark:border-yellow-400/40',
     iconColor: 'text-yellow-200',
     labelColor: 'text-yellow-100',

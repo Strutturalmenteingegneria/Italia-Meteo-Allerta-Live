@@ -4035,11 +4035,21 @@ async function startServer() {
           dotfiles: 'allow',
           maxAge: '1h',
           setHeaders(res, filePath) {
+            const baseName = path.basename(filePath);
             if (filePath.endsWith('assetlinks.json')) {
               res.setHeader('Content-Type', 'application/json; charset=utf-8');
               res.setHeader('Cache-Control', 'public, max-age=300');
             } else if (filePath.endsWith('privacy-policy.html') || filePath.endsWith('terms.html')) {
               res.setHeader('Cache-Control', 'public, max-age=300');
+            } else if (
+              baseName === 'index.html' ||
+              baseName === 'sw.js' ||
+              baseName === 'registerSW.js' ||
+              baseName === 'manifest.webmanifest'
+            ) {
+              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             }
           },
         })
@@ -4049,6 +4059,7 @@ async function startServer() {
           res.status(404).json({ error: 'Risorsa non trovata.' });
           return;
         }
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
