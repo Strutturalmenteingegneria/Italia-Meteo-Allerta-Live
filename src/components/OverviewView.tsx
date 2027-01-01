@@ -323,8 +323,12 @@ export function OverviewView({
                         )}
                       </div>
                     </>
-                  ) : (
+                  ) : loading ? (
                     <div className="h-20 rounded-xl bg-white/10 animate-pulse" />
+                  ) : (
+                    <p className="text-xs text-white/80">
+                      Meteo locale momentaneamente non disponibile.
+                    </p>
                   )}
                 </div>
 

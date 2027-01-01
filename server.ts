@@ -259,7 +259,8 @@ const DPC_TS_CACHE_FILE = '/tmp/allerta_comune_dpc_ts.txt';
 const BULLETIN_TTL_MS = 10 * 60 * 1000;
 const METEOALARM_TTL_MS = 10 * 60 * 1000;
 const ER_TTL_MS = 10 * 60 * 1000;
-const WEATHER_TTL_MS = 5 * 60 * 1000;
+const WEATHER_TTL_MS = 15 * 60 * 1000;
+let openMeteoCooldownUntil = 0;
 
 async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = 10000): Promise<globalThis.Response> {
   const controller = new AbortController();
@@ -1158,6 +1159,299 @@ function wmoToItalian(code: number): string {
 
 const WEEKDAY_SHORT = ['Dom', 'Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'];
 
+function metNoSymbolToWmo(symbolCode?: string): number {
+  const s = (symbolCode || '').toLowerCase().replace(/_(day|night|polartwilight)$/, '');
+  if (!s) return 3;
+  if (s.includes('thunder')) return s.includes('heavy') ? 99 : 95;
+  if (s === 'clearsky') return 0;
+  if (s === 'fair') return 1;
+  if (s === 'partlycloudy') return 2;
+  if (s === 'cloudy') return 3;
+  if (s === 'fog') return 45;
+  if (s.includes('sleet')) return s.includes('heavy') ? 69 : 68;
+  if (s.includes('snow')) {
+    if (s.includes('heavy')) return 75;
+    if (s.includes('light')) return 71;
+    return 73;
+  }
+  if (s.includes('rainshowers')) {
+    if (s.includes('heavy')) return 82;
+    if (s.includes('light')) return 80;
+    return 81;
+  }
+  if (s.includes('rain')) {
+    if (s.includes('heavy')) return 65;
+    if (s.includes('light')) return 61;
+    return 63;
+  }
+  return 3;
+}
+
+function formatRomeParts(isoUtc: string): {
+  date: string;
+  time: string;
+  hour: number;
+  isoLocal: string;
+} {
+  const d = new Date(isoUtc);
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Rome',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const y = get('year');
+  const m = get('month');
+  const day = get('day');
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  const mm = get('minute');
+  return {
+    date: `${y}-${m}-${day}`,
+    time: `${hh}:${mm}`,
+    hour: Number(hh),
+    isoLocal: `${y}-${m}-${day}T${hh}:${mm}`,
+  };
+}
+
+function estimateSunTimesRome(dateStr: string, lat: number, lon: number): { sunrise: string; sunset: string } {
+  try {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const utcMidnight = Date.UTC(y, m - 1, d);
+    const startOfYear = Date.UTC(y, 0, 1);
+    const dayOfYear = Math.floor((utcMidnight - startOfYear) / 86400000) + 1;
+    const rad = Math.PI / 180;
+    const decl = 23.45 * Math.sin(rad * ((360 / 365) * (dayOfYear - 81)));
+    const cosH = Math.max(
+      -0.99,
+      Math.min(0.99, -Math.tan(lat * rad) * Math.tan(decl * rad) - 0.0145 / (Math.cos(lat * rad) * Math.cos(decl * rad)))
+    );
+    const halfDayHrs = (Math.acos(cosH) / rad) / 15;
+    const b = (2 * Math.PI * (dayOfYear - 81)) / 364;
+    const eotMin = 9.87 * Math.sin(2 * b) - 7.53 * Math.cos(b) - 1.5 * Math.sin(b);
+    const solarNoonUtcMin = 720 - 4 * lon - eotMin;
+    const toLocalHm = (utcMin: number) => {
+      const dt = new Date(utcMidnight + Math.round(utcMin) * 60000);
+      return formatRomeParts(dt.toISOString()).time;
+    };
+    return {
+      sunrise: toLocalHm(solarNoonUtcMin - halfDayHrs * 60),
+      sunset: toLocalHm(solarNoonUtcMin + halfDayHrs * 60),
+    };
+  } catch {
+    return { sunrise: '', sunset: '' };
+  }
+}
+
+async function loadWeatherFromMetNo(lat: number, lon: number): Promise<WeatherPayload | null> {
+  const url = `https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        'User-Agent': 'ItaliaMeteoAllertaLive/1.0 (https://italia-meteo-allerta-live.onrender.com; strutturalmenteing@gmail.com)',
+        Accept: 'application/json',
+      },
+    },
+    9000
+  );
+  if (!res.ok) throw new Error(`MET Norway HTTP ${res.status}`);
+
+  const raw = (await res.json()) as {
+    properties?: {
+      timeseries?: Array<{
+        time: string;
+        data: {
+          instant: {
+            details: {
+              air_temperature?: number;
+              apparent_air_temperature?: number;
+              relative_humidity?: number;
+              wind_speed?: number;
+              wind_speed_of_gust?: number;
+              wind_from_direction?: number;
+              cloud_area_fraction?: number;
+              air_pressure_at_sea_level?: number;
+              ultraviolet_index_clear_sky?: number;
+            };
+          };
+          next_1_hours?: {
+            summary?: { symbol_code?: string };
+            details?: { precipitation_amount?: number; probability_of_precipitation?: number };
+          };
+          next_6_hours?: {
+            summary?: { symbol_code?: string };
+            details?: {
+              precipitation_amount?: number;
+              probability_of_precipitation?: number;
+              air_temperature_max?: number;
+              air_temperature_min?: number;
+            };
+          };
+        };
+      }>;
+    };
+  };
+
+  const series = raw.properties?.timeseries || [];
+  if (series.length === 0) throw new Error('MET Norway empty timeseries');
+
+  const nowMs = Date.now();
+  let curIdx = series.findIndex((entry) => Date.parse(entry.time) >= nowMs - 30 * 60 * 1000);
+  if (curIdx < 0) curIdx = 0;
+  const curEntry = series[curIdx];
+  const cd = curEntry.data.instant.details;
+  const curSym =
+    curEntry.data.next_1_hours?.summary?.symbol_code ||
+    curEntry.data.next_6_hours?.summary?.symbol_code ||
+    'cloudy';
+  const curLocal = formatRomeParts(curEntry.time);
+  const curCode = metNoSymbolToWmo(curSym);
+  const isDayNow = curSym.includes('_night')
+    ? false
+    : curSym.includes('_day')
+      ? true
+      : curLocal.hour >= 7 && curLocal.hour < 18;
+  const windKmh = Math.round((cd.wind_speed ?? 0) * 3.6);
+  const gustKmh = Math.round((cd.wind_speed_of_gust ?? (cd.wind_speed ?? 0) * 1.4) * 3.6);
+
+  const current: CurrentWeather = {
+    temperature: Math.round(cd.air_temperature ?? 0),
+    apparentTemperature: Math.round(cd.apparent_air_temperature ?? cd.air_temperature ?? 0),
+    humidity: Math.round(cd.relative_humidity ?? 0),
+    windSpeed: windKmh,
+    windGusts: Math.max(windKmh, gustKmh),
+    windDirection: Math.round(cd.wind_from_direction ?? 0),
+    precipitation: Number((curEntry.data.next_1_hours?.details?.precipitation_amount ?? 0).toFixed(1)),
+    weatherCode: curCode,
+    conditionLabel: wmoToItalian(curCode),
+    isDay: isDayNow,
+    pressure: Math.round(cd.air_pressure_at_sea_level ?? 1013),
+    cloudCover: Math.round(cd.cloud_area_fraction ?? 0),
+    time: curLocal.isoLocal,
+  };
+
+  const hourly: HourlyForecastItem[] = [];
+  for (let i = curIdx; i < series.length && hourly.length < 24; i++) {
+    const entry = series[i];
+    const loc = formatRomeParts(entry.time);
+    const det = entry.data.instant.details;
+    const sym =
+      entry.data.next_1_hours?.summary?.symbol_code ||
+      entry.data.next_6_hours?.summary?.symbol_code ||
+      'cloudy';
+    const code = metNoSymbolToWmo(sym);
+    const precAmt = entry.data.next_1_hours?.details?.precipitation_amount ?? 0;
+    const precProb = entry.data.next_1_hours?.details?.probability_of_precipitation ?? 0;
+    hourly.push({
+      time: loc.isoLocal,
+      hourLabel: hourly.length === 0 ? 'Ora' : loc.time,
+      temperature: Math.round(det.air_temperature ?? 0),
+      precipitationProbability: Math.round(precProb),
+      precipitation: Number(precAmt.toFixed(1)),
+      weatherCode: code,
+      conditionLabel: wmoToItalian(code),
+      windSpeed: Math.round((det.wind_speed ?? 0) * 3.6),
+      isDay: sym.includes('_night') ? false : sym.includes('_day') ? true : loc.hour >= 7 && loc.hour < 18,
+    });
+  }
+
+  // Group all series entries by Rome date for up to 7 days
+  const byDate = new Map<string, typeof series>();
+  for (const entry of series) {
+    const dateKey = formatRomeParts(entry.time).date;
+    const arr = byDate.get(dateKey);
+    if (arr) arr.push(entry);
+    else byDate.set(dateKey, [entry]);
+  }
+
+  const todayStr = curLocal.date;
+  const daily: DailyForecastItem[] = Array.from(byDate.entries())
+    .filter(([dateKey]) => dateKey >= todayStr)
+    .slice(0, 7)
+    .map(([dateStr, entries], idx) => {
+      let minT = Infinity;
+      let maxT = -Infinity;
+      let maxWind = 0;
+      let maxUv = 0;
+      let precipSum = 0;
+      let maxProb = 0;
+      let bestCode = 3;
+      let bestPriority = -1;
+
+      for (const entry of entries) {
+        const det = entry.data.instant.details;
+        const loc = formatRomeParts(entry.time);
+        if (typeof det.air_temperature === 'number') {
+          minT = Math.min(minT, det.air_temperature);
+          maxT = Math.max(maxT, det.air_temperature);
+        }
+        const n6 = entry.data.next_6_hours?.details;
+        if (n6) {
+          if (typeof n6.air_temperature_min === 'number') minT = Math.min(minT, n6.air_temperature_min);
+          if (typeof n6.air_temperature_max === 'number') maxT = Math.max(maxT, n6.air_temperature_max);
+          if (typeof n6.probability_of_precipitation === 'number') {
+            maxProb = Math.max(maxProb, n6.probability_of_precipitation);
+          }
+        }
+        const n1 = entry.data.next_1_hours?.details;
+        if (n1) {
+          precipSum += n1.precipitation_amount ?? 0;
+          if (typeof n1.probability_of_precipitation === 'number') {
+            maxProb = Math.max(maxProb, n1.probability_of_precipitation);
+          }
+        } else if (n6 && [0, 6, 12, 18].includes(loc.hour)) {
+          precipSum += n6.precipitation_amount ?? 0;
+        }
+        maxWind = Math.max(maxWind, (det.wind_speed ?? 0) * 3.6);
+        maxUv = Math.max(maxUv, det.ultraviolet_index_clear_sky ?? 0);
+
+        const sym =
+          entry.data.next_6_hours?.summary?.symbol_code ||
+          entry.data.next_1_hours?.summary?.symbol_code;
+        if (sym) {
+          const score = Math.abs(loc.hour - 12) <= 3 ? 2 : 1;
+          if (score > bestPriority) {
+            bestPriority = score;
+            bestCode = metNoSymbolToWmo(sym);
+          }
+        }
+      }
+
+      if (!Number.isFinite(minT)) minT = current.temperature;
+      if (!Number.isFinite(maxT)) maxT = current.temperature;
+      const [y, m, d] = dateStr.split('-').map(Number);
+      const dt = new Date(y, m - 1, d);
+      const dayLabel = idx === 0 ? 'Oggi' : idx === 1 ? 'Domani' : `${WEEKDAY_SHORT[dt.getDay()]} ${d}`;
+      const sun = estimateSunTimesRome(dateStr, lat, lon);
+
+      return {
+        date: dateStr,
+        dayLabel,
+        weatherCode: bestCode,
+        conditionLabel: wmoToItalian(bestCode),
+        tempMax: Math.round(maxT),
+        tempMin: Math.round(minT),
+        precipitationSum: Number(precipSum.toFixed(1)),
+        precipitationProbabilityMax: Math.round(maxProb),
+        windSpeedMax: Math.round(maxWind),
+        uvIndexMax: Number(maxUv.toFixed(1)),
+        sunrise: sun.sunrise,
+        sunset: sun.sunset,
+      };
+    });
+
+  return {
+    current,
+    hourly,
+    daily,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 async function loadWeather(lat: number, lon: number): Promise<WeatherPayload | null> {
   const key = `${lat.toFixed(2)}_${lon.toFixed(2)}`;
   const cached = weatherCache.get(key);
@@ -1165,130 +1459,147 @@ async function loadWeather(lat: number, lon: number): Promise<WeatherPayload | n
     return cached.data;
   }
 
-  try {
-    const params = new URLSearchParams({
-      latitude: String(lat),
-      longitude: String(lon),
-      timezone: 'Europe/Rome',
-      forecast_days: '7',
-      current:
-        'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m',
-      hourly: 'temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day',
-      daily:
-        'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max',
-    });
+  if (Date.now() >= openMeteoCooldownUntil) {
+    try {
+      const params = new URLSearchParams({
+        latitude: String(lat),
+        longitude: String(lon),
+        timezone: 'Europe/Rome',
+        forecast_days: '7',
+        current:
+          'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m',
+        hourly: 'temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,is_day',
+        daily:
+          'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max',
+      });
 
-    const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, undefined, 9000);
-    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+      const res = await fetchWithTimeout(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, undefined, 9000);
+      if (res.status === 429) {
+        openMeteoCooldownUntil = Date.now() + 10 * 60 * 1000;
+        throw new Error('Open-Meteo HTTP 429 (cooldown 10m)');
+      }
+      if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
 
-    const raw = (await res.json()) as {
-      current: {
-        time: string;
-        temperature_2m: number;
-        relative_humidity_2m: number;
-        apparent_temperature: number;
-        is_day: number;
-        precipitation: number;
-        weather_code: number;
-        cloud_cover: number;
-        surface_pressure: number;
-        wind_speed_10m: number;
-        wind_direction_10m: number;
-        wind_gusts_10m: number;
+      const raw = (await res.json()) as {
+        current: {
+          time: string;
+          temperature_2m: number;
+          relative_humidity_2m: number;
+          apparent_temperature: number;
+          is_day: number;
+          precipitation: number;
+          weather_code: number;
+          cloud_cover: number;
+          surface_pressure: number;
+          wind_speed_10m: number;
+          wind_direction_10m: number;
+          wind_gusts_10m: number;
+        };
+        hourly: {
+          time: string[];
+          temperature_2m: number[];
+          precipitation_probability: number[];
+          precipitation: number[];
+          weather_code: number[];
+          wind_speed_10m: number[];
+          is_day: number[];
+        };
+        daily: {
+          time: string[];
+          weather_code: number[];
+          temperature_2m_max: number[];
+          temperature_2m_min: number[];
+          sunrise: string[];
+          sunset: string[];
+          uv_index_max: number[];
+          precipitation_sum: number[];
+          precipitation_probability_max: number[];
+          wind_speed_10m_max: number[];
+        };
       };
-      hourly: {
-        time: string[];
-        temperature_2m: number[];
-        precipitation_probability: number[];
-        precipitation: number[];
-        weather_code: number[];
-        wind_speed_10m: number[];
-        is_day: number[];
+
+      const current: CurrentWeather = {
+        temperature: Math.round(raw.current.temperature_2m),
+        apparentTemperature: Math.round(raw.current.apparent_temperature),
+        humidity: Math.round(raw.current.relative_humidity_2m),
+        windSpeed: Math.round(raw.current.wind_speed_10m),
+        windGusts: Math.round(raw.current.wind_gusts_10m),
+        windDirection: Math.round(raw.current.wind_direction_10m),
+        precipitation: Number((raw.current.precipitation || 0).toFixed(1)),
+        weatherCode: raw.current.weather_code,
+        conditionLabel: wmoToItalian(raw.current.weather_code),
+        isDay: raw.current.is_day === 1,
+        pressure: Math.round(raw.current.surface_pressure),
+        cloudCover: Math.round(raw.current.cloud_cover),
+        time: raw.current.time,
       };
-      daily: {
-        time: string[];
-        weather_code: number[];
-        temperature_2m_max: number[];
-        temperature_2m_min: number[];
-        sunrise: string[];
-        sunset: string[];
-        uv_index_max: number[];
-        precipitation_sum: number[];
-        precipitation_probability_max: number[];
-        wind_speed_10m_max: number[];
-      };
-    };
 
-    const current: CurrentWeather = {
-      temperature: Math.round(raw.current.temperature_2m),
-      apparentTemperature: Math.round(raw.current.apparent_temperature),
-      humidity: Math.round(raw.current.relative_humidity_2m),
-      windSpeed: Math.round(raw.current.wind_speed_10m),
-      windGusts: Math.round(raw.current.wind_gusts_10m),
-      windDirection: Math.round(raw.current.wind_direction_10m),
-      precipitation: Number((raw.current.precipitation || 0).toFixed(1)),
-      weatherCode: raw.current.weather_code,
-      conditionLabel: wmoToItalian(raw.current.weather_code),
-      isDay: raw.current.is_day === 1,
-      pressure: Math.round(raw.current.surface_pressure),
-      cloudCover: Math.round(raw.current.cloud_cover),
-      time: raw.current.time,
-    };
+      const currentHourPrefix = raw.current.time.slice(0, 13);
+      let startIdx = raw.hourly.time.findIndex((t) => t.startsWith(currentHourPrefix));
+      if (startIdx < 0) startIdx = 0;
 
-    // Start hourly forecast from current hour
-    const currentHourPrefix = raw.current.time.slice(0, 13);
-    let startIdx = raw.hourly.time.findIndex((t) => t.startsWith(currentHourPrefix));
-    if (startIdx < 0) startIdx = 0;
+      const hourly: HourlyForecastItem[] = raw.hourly.time
+        .slice(startIdx, startIdx + 24)
+        .map((t, offset) => {
+          const idx = startIdx + offset;
+          const hh = t.slice(11, 16);
+          return {
+            time: t,
+            hourLabel: offset === 0 ? 'Ora' : hh,
+            temperature: Math.round(raw.hourly.temperature_2m[idx]),
+            precipitationProbability: Math.round(raw.hourly.precipitation_probability[idx] || 0),
+            precipitation: Number((raw.hourly.precipitation[idx] || 0).toFixed(1)),
+            weatherCode: raw.hourly.weather_code[idx],
+            conditionLabel: wmoToItalian(raw.hourly.weather_code[idx]),
+            windSpeed: Math.round(raw.hourly.wind_speed_10m[idx] || 0),
+            isDay: raw.hourly.is_day[idx] === 1,
+          };
+        });
 
-    const hourly: HourlyForecastItem[] = raw.hourly.time
-      .slice(startIdx, startIdx + 24)
-      .map((t, offset) => {
-        const idx = startIdx + offset;
-        const hh = t.slice(11, 16);
+      const daily: DailyForecastItem[] = raw.daily.time.map((dateStr, idx) => {
+        const [y, m, d] = dateStr.split('-').map(Number);
+        const dt = new Date(y, m - 1, d);
+        const dayLabel = idx === 0 ? 'Oggi' : idx === 1 ? 'Domani' : `${WEEKDAY_SHORT[dt.getDay()]} ${d}`;
         return {
-          time: t,
-          hourLabel: offset === 0 ? 'Ora' : hh,
-          temperature: Math.round(raw.hourly.temperature_2m[idx]),
-          precipitationProbability: Math.round(raw.hourly.precipitation_probability[idx] || 0),
-          precipitation: Number((raw.hourly.precipitation[idx] || 0).toFixed(1)),
-          weatherCode: raw.hourly.weather_code[idx],
-          conditionLabel: wmoToItalian(raw.hourly.weather_code[idx]),
-          windSpeed: Math.round(raw.hourly.wind_speed_10m[idx] || 0),
-          isDay: raw.hourly.is_day[idx] === 1,
+          date: dateStr,
+          dayLabel,
+          weatherCode: raw.daily.weather_code[idx],
+          conditionLabel: wmoToItalian(raw.daily.weather_code[idx]),
+          tempMax: Math.round(raw.daily.temperature_2m_max[idx]),
+          tempMin: Math.round(raw.daily.temperature_2m_min[idx]),
+          precipitationSum: Number((raw.daily.precipitation_sum[idx] || 0).toFixed(1)),
+          precipitationProbabilityMax: Math.round(raw.daily.precipitation_probability_max[idx] || 0),
+          windSpeedMax: Math.round(raw.daily.wind_speed_10m_max[idx] || 0),
+          uvIndexMax: Number((raw.daily.uv_index_max[idx] || 0).toFixed(1)),
+          sunrise: (raw.daily.sunrise[idx] || '').slice(11, 16),
+          sunset: (raw.daily.sunset[idx] || '').slice(11, 16),
         };
       });
 
-    const daily: DailyForecastItem[] = raw.daily.time.map((dateStr, idx) => {
-      const [y, m, d] = dateStr.split('-').map(Number);
-      const dt = new Date(y, m - 1, d);
-      const dayLabel = idx === 0 ? 'Oggi' : idx === 1 ? 'Domani' : `${WEEKDAY_SHORT[dt.getDay()]} ${d}`;
-      return {
-        date: dateStr,
-        dayLabel,
-        weatherCode: raw.daily.weather_code[idx],
-        conditionLabel: wmoToItalian(raw.daily.weather_code[idx]),
-        tempMax: Math.round(raw.daily.temperature_2m_max[idx]),
-        tempMin: Math.round(raw.daily.temperature_2m_min[idx]),
-        precipitationSum: Number((raw.daily.precipitation_sum[idx] || 0).toFixed(1)),
-        precipitationProbabilityMax: Math.round(raw.daily.precipitation_probability_max[idx] || 0),
-        windSpeedMax: Math.round(raw.daily.wind_speed_10m_max[idx] || 0),
-        uvIndexMax: Number((raw.daily.uv_index_max[idx] || 0).toFixed(1)),
-        sunrise: (raw.daily.sunrise[idx] || '').slice(11, 16),
-        sunset: (raw.daily.sunset[idx] || '').slice(11, 16),
+      const payload: WeatherPayload = {
+        current,
+        hourly,
+        daily,
+        fetchedAt: new Date().toISOString(),
       };
-    });
-
-    const payload: WeatherPayload = {
-      current,
-      hourly,
-      daily,
-      fetchedAt: new Date().toISOString(),
-    };
-    weatherCache.set(key, { data: payload, fetchedAt: Date.now() });
-    return payload;
-  } catch {
-    return cached?.data ?? null;
+      weatherCache.set(key, { data: payload, fetchedAt: Date.now() });
+      return payload;
+    } catch (err) {
+      console.warn('[weather] Open-Meteo fallback:', (err as Error).message);
+    }
   }
+
+  try {
+    const metPayload = await loadWeatherFromMetNo(lat, lon);
+    if (metPayload) {
+      weatherCache.set(key, { data: metPayload, fetchedAt: Date.now() });
+      return metPayload;
+    }
+  } catch (err) {
+    console.warn('[weather] MET Norway failed:', (err as Error).message);
+  }
+
+  return cached?.data ?? null;
 }
 
 function toZoneRisks(zone: ParsedGeoZone | undefined): DpcZoneRisks | null {
