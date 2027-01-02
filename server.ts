@@ -22,6 +22,7 @@ import type {
   NationalMapResponse,
   NationalZoneAlert,
   OrdinanceLinkItem,
+  RegionalAlertOverlay,
   RegionalPortal,
   RegionalSensorReading,
   RegionalSensorsResponse,
@@ -1123,6 +1124,600 @@ async function loadEmiliaRomagnaAlert(): Promise<EmiliaRomagnaAlert | null> {
   }
 }
 
+const METEO3R_ALLERTA_AREE_URL =
+  'https://staticm3r.arpa.piemonte.it/meteo3r_production/mappe/allertaAree.json';
+const METEO3R_AREA_DETAIL_BASE =
+  'https://staticm3r.arpa.piemonte.it/meteo3r_production/aree';
+const METEO3R_TTL_MS = 10 * 60 * 1000;
+
+let meteo3RSummaryCache: {
+  byCodeDate: Map<string, Record<string, AlertLevel>>;
+  fetchedAt: number;
+} | null = null;
+const meteo3RDetailCache = new Map<
+  string,
+  {
+    raw: Array<Record<string, string>>;
+    fetchedAt: number;
+  }
+>();
+
+const METEO3R_ZONE_ENTRIES: Array<[string, string]> = [
+  ['Bacini Liguri Marittimi di Ponente', 'Lig-A'],
+  ['Bacini Liguri Marittimi di Centro', 'Lig-B'],
+  ['Bacini Liguri Marittimi di Levante', 'Lig-C'],
+  ['Bacini Liguri Padani di Ponente', 'Lig-D'],
+  ['Bacini Liguri Padani di Levante', 'Lig-E'],
+  ['Toce', 'Piem-A'],
+  ['Val Sesia, Cervo e Chiusella', 'Piem-B'],
+  ['Valli Orco, Lanzo e Sangone', 'Piem-C'],
+  ['Valli Susa, Chisone, Pellice e Po', 'Piem-D'],
+  ['Valli Varaita, Maira e Stura', 'Piem-E'],
+  ['Valle Tanaro', 'Piem-F'],
+  ['Belbo e Bormida', 'Piem-G'],
+  ['Scrivia', 'Piem-H'],
+  ['Pianura settentrionale', 'Piem-I'],
+  ['Pianura Torinese e Colline', 'Piem-L'],
+  ['Pianura Cuneese', 'Piem-M'],
+  [
+    "Valle d'Aosta centrale, Valle del Gran San Bernardo da Aosta a Valpelline, Valle di Saint-Barthélemy e Valtournenche",
+    'Vda-A',
+  ],
+  [
+    "Bassa Valle d'Aosta, dalla Gola di Montjovet a Pont-Saint-Martin, Valle del torrente Chalamy, Valle d'Ayas, Valle di Champorcher e Valle di Gresso",
+    'Vda-B',
+  ],
+  ['Valle di Cogne, Valsavarenche e Valle di Rhêmes', 'Vda-C'],
+  ['Dorsale settentrionale e nord-occidentale, Valgrisenche e Valdigne', 'Vda-D'],
+];
+
+const METEO3R_CODE_BY_NORM_ZONE = new Map<string, string>(
+  METEO3R_ZONE_ENTRIES.map(([name, code]) => [normalizeText(name), code])
+);
+
+function findMeteo3RCode(zoneName?: string): string | null {
+  if (!zoneName) return null;
+  const norm = normalizeText(zoneName);
+  return METEO3R_CODE_BY_NORM_ZONE.get(norm) ?? null;
+}
+
+function parseMeteo3RLetter(val?: string): AlertLevel {
+  const s = (val || '').trim().toUpperCase();
+  if (s === 'R' || s === 'RED') return 'red';
+  if (s === 'A' || s === 'O' || s === 'ORANGE') return 'orange';
+  if (s === 'G' || s === 'Y' || s === 'YELLOW') return 'yellow';
+  return 'green';
+}
+
+function addDaysIso(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+async function loadMeteo3RAreasSummary(
+  force = false
+): Promise<Map<string, Record<string, AlertLevel>>> {
+  if (!force && meteo3RSummaryCache && Date.now() - meteo3RSummaryCache.fetchedAt < METEO3R_TTL_MS) {
+    return meteo3RSummaryCache.byCodeDate;
+  }
+
+  try {
+    const res = await fetchWithTimeout(METEO3R_ALLERTA_AREE_URL, undefined, 6000);
+    if (!res.ok) throw new Error(`Meteo3R HTTP ${res.status}`);
+    const rows = (await res.json()) as Array<Record<string, string>>;
+    const byCodeDate = new Map<string, Record<string, AlertLevel>>();
+
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        const code = String(row.CODICE || '').trim();
+        if (!code) continue;
+        const dateMax: Record<string, AlertLevel> = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (k === 'CODICE') continue;
+          const m = k.match(/^(\d{4}-\d{2}-\d{2})/);
+          if (!m) continue;
+          const dateStr = m[1];
+          const lv = parseMeteo3RLetter(v);
+          dateMax[dateStr] = maxLevel(dateMax[dateStr] || 'green', lv);
+        }
+        byCodeDate.set(code, dateMax);
+      }
+    }
+
+    meteo3RSummaryCache = { byCodeDate, fetchedAt: Date.now() };
+    return byCodeDate;
+  } catch (err) {
+    console.warn('[meteo3r] summary fallback:', (err as Error).message);
+    return meteo3RSummaryCache?.byCodeDate ?? new Map();
+  }
+}
+
+async function loadMeteo3RAreaOverlay(
+  zoneCode: string,
+  todayIso: string,
+  tomorrowIso: string,
+  force = false
+): Promise<{
+  sourceLabel: string;
+  zoneCode: string;
+  portalUrl: string;
+  todayLevels: Record<string, AlertLevel>;
+  tomorrowLevels: Record<string, AlertLevel>;
+} | null> {
+  let rows =
+    !force && meteo3RDetailCache.get(zoneCode) && Date.now() - meteo3RDetailCache.get(zoneCode)!.fetchedAt < METEO3R_TTL_MS
+      ? meteo3RDetailCache.get(zoneCode)!.raw
+      : null;
+
+  if (!rows) {
+    try {
+      const res = await fetchWithTimeout(
+        `${METEO3R_AREA_DETAIL_BASE}/area_${encodeURIComponent(zoneCode)}_allerta.json`,
+        undefined,
+        6000
+      );
+      if (!res.ok) throw new Error(`Meteo3R detail HTTP ${res.status}`);
+      const json = (await res.json()) as { ALLERTE?: Array<Record<string, string>> };
+      rows = Array.isArray(json.ALLERTE) ? json.ALLERTE : [];
+      meteo3RDetailCache.set(zoneCode, { raw: rows, fetchedAt: Date.now() });
+    } catch (err) {
+      console.warn(`[meteo3r] detail ${zoneCode} failed:`, (err as Error).message);
+      rows = meteo3RDetailCache.get(zoneCode)?.raw ?? null;
+    }
+  }
+
+  if (!rows || rows.length === 0) return null;
+
+  const riskMap: Array<[string, string]> = [
+    ['IDRA', 'Idraulica'],
+    ['IDRO', 'Idrogeologica'],
+    ['TEMP', 'Temporali'],
+    ['NEVE', 'Neve'],
+    ['VALA', 'Valanghe'],
+  ];
+
+  const extractForDate = (targetDate: string): Record<string, AlertLevel> => {
+    const out: Record<string, AlertLevel> = {};
+    for (const row of rows!) {
+      const datePrefix = String(row.DATA_I || '').slice(0, 10);
+      if (datePrefix !== targetDate) continue;
+      for (const [key, label] of riskMap) {
+        const rawVal = row[key];
+        if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') continue;
+        const lv = parseMeteo3RLetter(String(rawVal));
+        out[label] = maxLevel(out[label] || 'green', lv);
+      }
+    }
+    return out;
+  };
+
+  const isLig = zoneCode.startsWith('Lig-');
+  const isVda = zoneCode.startsWith('Vda-');
+  const sourceLabel = isLig
+    ? 'Allerta Liguria (ARPAL · Meteo3R)'
+    : isVda
+      ? "Centro Funzionale Valle d'Aosta (Meteo3R)"
+      : 'ARPA Piemonte (Meteo3R)';
+  const portalUrl = isLig
+    ? 'https://allertaliguria.regione.liguria.it/'
+    : isVda
+      ? 'https://cf.regione.vda.it/'
+      : 'https://www.arpa.piemonte.it/rischi_naturali/';
+
+  return {
+    sourceLabel,
+    zoneCode,
+    portalUrl,
+    todayLevels: extractForDate(todayIso),
+    tomorrowLevels: extractForDate(tomorrowIso),
+  };
+}
+
+function applyMeteo3RToZone(
+  zone: ParsedGeoZone,
+  targetIso: string,
+  m3rSummary: Map<string, Record<string, AlertLevel>>
+): ParsedGeoZone {
+  const code = findMeteo3RCode(zone.zoneName);
+  if (!code) return zone;
+  const regLevel = m3rSummary.get(code)?.[targetIso];
+  if (!regLevel || LEVEL_ORDER[regLevel] <= LEVEL_ORDER[zone.overallLevel]) return zone;
+  return {
+    ...zone,
+    overallLevel: regLevel,
+    overallLabel:
+      regLevel === 'red'
+        ? 'Elevata criticità (bollettino regionale)'
+        : regLevel === 'orange'
+          ? 'Moderata criticità (bollettino regionale)'
+          : 'Ordinaria criticità / Allerta gialla (bollettino regionale)',
+  };
+}
+
+function applyMeteo3RToPaths(
+  paths: MapZonePath[],
+  targetIso: string,
+  m3rSummary: Map<string, Record<string, AlertLevel>>
+): MapZonePath[] {
+  if (m3rSummary.size === 0) return paths;
+  return paths.map((p) => {
+    const code = findMeteo3RCode(p.zoneName);
+    if (!code) return p;
+    const regLevel = m3rSummary.get(code)?.[targetIso];
+    if (!regLevel || LEVEL_ORDER[regLevel] <= LEVEL_ORDER[p.overallLevel]) return p;
+    return { ...p, overallLevel: regLevel };
+  });
+}
+
+// ---------- Calabria (Protezione Civile Calabria ws_last_mau.php) ----------
+const CALABRIA_ALERT_URL =
+  'https://www.protezionecivilecalabria.it/bollettino-meteo/ws/ws_last_mau.php';
+const CALABRIA_TTL_MS = 10 * 60 * 1000;
+
+const CALABRIA_AREA_ENTRIES: Array<[string, string]> = [
+  ['Versante Tirrenico Settentrionale', 'area1'],
+  ['Versante Tirrenico Centro-settentrionale', 'area2'],
+  ['Versante Tirrenico Centro-meridionale', 'area3'],
+  ['Versante Tirrenico Meridionale', 'area4'],
+  ['Versante Jonico Settentrionale', 'area5'],
+  ['Versante Jonico Centro-settentrionale', 'area6'],
+  ['Versante Jionico Centro-meridionale', 'area7'], // DPC typo
+  ['Versante Jonico Centro-meridionale', 'area7'],
+  ['Versante Jonico Meridionale', 'area8'],
+];
+
+const CALABRIA_CODE_BY_NORM_ZONE = new Map<string, string>(
+  CALABRIA_AREA_ENTRIES.map(([name, code]) => [normalizeText(name), code])
+);
+
+function findCalabriaCode(zoneName?: string): string | null {
+  if (!zoneName) return null;
+  return CALABRIA_CODE_BY_NORM_ZONE.get(normalizeText(zoneName)) ?? null;
+}
+
+function parseNumericAlertLevel(val: unknown): AlertLevel {
+  const n = Number(val);
+  if (n >= 3) return 'red';
+  if (n === 2) return 'orange';
+  if (n === 1) return 'yellow';
+  return 'green';
+}
+
+interface CalabriaAlertData {
+  issuedAt: string;
+  byDateArea: Map<string, Record<string, AlertLevel>>;
+  notesByDate: Map<string, string>;
+}
+
+let calabriaCache: { data: CalabriaAlertData; fetchedAt: number } | null = null;
+
+async function loadCalabriaAlerts(force = false): Promise<CalabriaAlertData | null> {
+  if (!force && calabriaCache && Date.now() - calabriaCache.fetchedAt < CALABRIA_TTL_MS) {
+    return calabriaCache.data;
+  }
+
+  try {
+    const res = await fetchWithTimeout(CALABRIA_ALERT_URL, undefined, 7000);
+    if (!res.ok) throw new Error(`Calabria HTTP ${res.status}`);
+    const raw = (await res.json()) as {
+      oggi?: Record<string, unknown>;
+      domani?: Record<string, unknown>;
+      documentDate?: string;
+    };
+
+    const issuedDateObj = raw.documentDate ? new Date(raw.documentDate) : new Date();
+    const issuedIso = Number.isNaN(issuedDateObj.getTime())
+      ? formatYmdIso(getRomeYmd())
+      : formatYmdIso(getRomeYmd(issuedDateObj));
+    const nextIso = addDaysIso(issuedIso, 1);
+
+    const byDateArea = new Map<string, Record<string, AlertLevel>>();
+    const notesByDate = new Map<string, string>();
+
+    const ingestDay = (iso: string, obj?: Record<string, unknown>) => {
+      if (!obj || typeof obj !== 'object') return;
+      const levels: Record<string, AlertLevel> = {};
+      for (let i = 1; i <= 8; i += 1) {
+        const key = `area${i}`;
+        if (obj[key] !== undefined && obj[key] !== null) {
+          levels[key] = parseNumericAlertLevel(obj[key]);
+        }
+      }
+      if (Object.keys(levels).length > 0) byDateArea.set(iso, levels);
+      if (typeof obj.testo === 'string' && obj.testo.trim()) {
+        notesByDate.set(iso, obj.testo.replace(/\s+/g, ' ').trim());
+      }
+    };
+
+    ingestDay(issuedIso, raw.oggi);
+    ingestDay(nextIso, raw.domani);
+
+    const data: CalabriaAlertData = {
+      issuedAt: raw.documentDate || '',
+      byDateArea,
+      notesByDate,
+    };
+    calabriaCache = { data, fetchedAt: Date.now() };
+    return data;
+  } catch (err) {
+    console.warn('[calabria] fallback:', (err as Error).message);
+    return calabriaCache?.data ?? null;
+  }
+}
+
+// ---------- Lombardia (allertaLOM · ArcGIS MapServer/1) ----------
+const LOMBARDIA_ARCGIS_URL =
+  'https://www.cartografia.servizirl.it/expo/rest/services/gestcom/previsioni/MapServer/1/query?where=CD_LIVELLO%3E0&outFields=DS_ZONA,DN_ZONA,CD_TIPOLOGIA,CD_LIVELLO,DT_PREVISIONE&returnGeometry=false&f=json';
+const LOMBARDIA_TTL_MS = 10 * 60 * 1000;
+
+// Verified from https://www.allertalom.regione.lombardia.it/espcom/tipologie-mappa
+const LOMBARDIA_TIPOLOGIA_LABELS: Record<number, string> = {
+  1: 'Valanghe',
+  2: 'Neve',
+  3: 'Incendi boschivi',
+  7: 'Temporali',
+  8: 'Vento forte',
+  9: 'Idrogeologica',
+  10: 'Idraulica',
+};
+
+interface LombardiaZoneDay {
+  zoneCode: string;
+  levels: Record<string, AlertLevel>;
+  max: AlertLevel;
+}
+
+interface LombardiaAlertData {
+  // key = normalizeText(DN_ZONA) -> isoDate -> LombardiaZoneDay
+  byNormZoneDate: Map<string, Map<string, LombardiaZoneDay>>;
+  fetchedAtIso: string;
+}
+
+let lombardiaCache: { data: LombardiaAlertData; fetchedAt: number } | null = null;
+
+async function loadLombardiaAlerts(force = false): Promise<LombardiaAlertData | null> {
+  if (!force && lombardiaCache && Date.now() - lombardiaCache.fetchedAt < LOMBARDIA_TTL_MS) {
+    return lombardiaCache.data;
+  }
+
+  try {
+    const res = await fetchWithTimeout(LOMBARDIA_ARCGIS_URL, undefined, 7000);
+    if (!res.ok) throw new Error(`Lombardia HTTP ${res.status}`);
+    const raw = (await res.json()) as {
+      features?: Array<{
+        attributes?: {
+          DS_ZONA?: string;
+          DN_ZONA?: string;
+          CD_TIPOLOGIA?: number;
+          CD_LIVELLO?: number;
+          DT_PREVISIONE?: number;
+        };
+      }>;
+    };
+
+    const byNormZoneDate = new Map<string, Map<string, LombardiaZoneDay>>();
+    const feats = Array.isArray(raw.features) ? raw.features : [];
+
+    for (const f of feats) {
+      const a = f.attributes;
+      if (!a || !a.DN_ZONA || !a.DT_PREVISIONE) continue;
+      const lv = parseNumericAlertLevel(a.CD_LIVELLO);
+      if (lv === 'green') continue;
+
+      const dsZone = String(a.DS_ZONA || '').trim();
+      const tipCode = Math.round(Number(a.CD_TIPOLOGIA));
+      const label = LOMBARDIA_TIPOLOGIA_LABELS[tipCode];
+      if (!label) continue;
+
+      const isoDate = formatYmdIso(getRomeYmd(new Date(Number(a.DT_PREVISIONE))));
+      const normName = normalizeText(String(a.DN_ZONA));
+      let dateMap = byNormZoneDate.get(normName);
+      if (!dateMap) {
+        dateMap = new Map();
+        byNormZoneDate.set(normName, dateMap);
+      }
+      let entry = dateMap.get(isoDate);
+      if (!entry) {
+        entry = { zoneCode: dsZone, levels: {}, max: 'green' };
+        dateMap.set(isoDate, entry);
+      } else if (!entry.zoneCode.startsWith('IM-') && dsZone.startsWith('IM-')) {
+        entry.zoneCode = dsZone;
+      }
+      entry.levels[label] = maxLevel(entry.levels[label] || 'green', lv);
+      entry.max = maxLevel(entry.max, lv);
+    }
+
+    const data: LombardiaAlertData = {
+      byNormZoneDate,
+      fetchedAtIso: new Date().toISOString(),
+    };
+    lombardiaCache = { data, fetchedAt: Date.now() };
+    return data;
+  } catch (err) {
+    console.warn('[lombardia] fallback:', (err as Error).message);
+    return lombardiaCache?.data ?? null;
+  }
+}
+
+// ---------- Toscana (CFR Toscana · quadro regionale) ----------
+const TOSCANA_CFR_URL = 'https://www.cfr.toscana.it/';
+const TOSCANA_TTL_MS = 10 * 60 * 1000;
+
+const ITALIAN_MONTHS: Record<string, string> = {
+  gennaio: '01',
+  febbraio: '02',
+  marzo: '03',
+  aprile: '04',
+  maggio: '05',
+  giugno: '06',
+  luglio: '07',
+  agosto: '08',
+  settembre: '09',
+  ottobre: '10',
+  novembre: '11',
+  dicembre: '12',
+};
+
+const TOSCANA_RISK_LABELS: Record<string, string> = {
+  idraulico: 'Idraulica',
+  temporali: 'Temporali',
+  idrogeologico: 'Idrogeologica',
+  neve: 'Neve',
+  ghiaccio: 'Ghiaccio',
+  vento: 'Vento',
+  mareggiate: 'Mareggiate',
+  valanghe: 'Valanghe',
+};
+
+function parseToscanaLevel(token: string): AlertLevel {
+  const s = token.toLowerCase();
+  if (s.includes('elevat') || s.includes('ross') || s.includes('alt')) return 'red';
+  if (s.includes('medi') || s.includes('aranci')) return 'orange';
+  if (s.includes('bass') || s.includes('giall')) return 'yellow';
+  return 'green';
+}
+
+function parseItalianDateToIso(dayStr: string, monthStr: string, yearStr: string): string | null {
+  const mm = ITALIAN_MONTHS[monthStr.trim().toLowerCase()];
+  if (!mm) return null;
+  const dd = String(Number(dayStr)).padStart(2, '0');
+  const yyyy = yearStr.trim();
+  if (!/^\d{4}$/.test(yyyy)) return null;
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+interface ToscanaAlertData {
+  byDateLevels: Map<string, Record<string, AlertLevel>>;
+}
+
+let toscanaCache: { data: ToscanaAlertData; fetchedAt: number } | null = null;
+
+async function loadToscanaAlert(force = false): Promise<ToscanaAlertData | null> {
+  if (!force && toscanaCache && Date.now() - toscanaCache.fetchedAt < TOSCANA_TTL_MS) {
+    return toscanaCache.data;
+  }
+
+  try {
+    const res = await fetchWithTimeout(TOSCANA_CFR_URL, undefined, 7000);
+    if (!res.ok) throw new Error(`Toscana CFR HTTP ${res.status}`);
+    const html = await res.text();
+
+    const byDateLevels = new Map<string, Record<string, AlertLevel>>();
+
+    // Parse "Situazione di <Giorno>, <DD> <Mese> <YYYY>" rows with 7 weather risk icons
+    const sections = html.split(/Situazione di\s+[A-Za-zÀ-ÿ]+,\s*(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/i);
+    for (let i = 1; i + 3 < sections.length; i += 4) {
+      const iso = parseItalianDateToIso(sections[i], sections[i + 1], sections[i + 2]);
+      const chunk = sections[i + 3].slice(0, 3200);
+      if (!iso) continue;
+      const levels: Record<string, AlertLevel> = {};
+      const imgRegex = /banner_allerta_meteo_395\/([a-z]+)_([a-z]+)\.png/gi;
+      let match: RegExpExecArray | null;
+      while ((match = imgRegex.exec(chunk)) !== null) {
+        const riskKey = match[1].toLowerCase();
+        const riskLabel = TOSCANA_RISK_LABELS[riskKey];
+        if (!riskLabel || riskKey === 'valanghe') continue;
+        levels[riskLabel] = parseToscanaLevel(match[2]);
+      }
+      if (Object.keys(levels).length > 0) {
+        byDateLevels.set(iso, levels);
+      }
+    }
+
+    // Attach Valanghe only if its explicit date matches an already parsed date
+    const valRegex =
+      /banner_allerta_meteo_395\/valanghe_([a-z]+)\.png[^>]*title="Situazione valanghe di\s+[A-Za-zÀ-ÿ]+,\s*(\d{1,2})(?:<br\s*\/?>|\s)+([A-Za-z]+)\s+(\d{4})/gi;
+    let vm: RegExpExecArray | null;
+    while ((vm = valRegex.exec(html)) !== null) {
+      const iso = parseItalianDateToIso(vm[2], vm[3], vm[4]);
+      if (!iso) continue;
+      const existing = byDateLevels.get(iso);
+      if (existing) {
+        existing.Valanghe = parseToscanaLevel(vm[1]);
+      }
+    }
+
+    const data: ToscanaAlertData = { byDateLevels };
+    toscanaCache = { data, fetchedAt: Date.now() };
+    return data;
+  } catch (err) {
+    console.warn('[toscana] fallback:', (err as Error).message);
+    return toscanaCache?.data ?? null;
+  }
+}
+
+// ---------- Unified zone-level regional overlay helpers ----------
+interface RegionalZoneSummaries {
+  m3r: Map<string, Record<string, AlertLevel>>;
+  calabria: CalabriaAlertData | null;
+  lombardia: LombardiaAlertData | null;
+}
+
+async function loadAllRegionalZoneSummaries(force = false): Promise<RegionalZoneSummaries> {
+  const [m3r, calabria, lombardia] = await Promise.all([
+    loadMeteo3RAreasSummary(force),
+    loadCalabriaAlerts(force),
+    loadLombardiaAlerts(force),
+  ]);
+  return { m3r, calabria, lombardia };
+}
+
+function getRegionalZoneMaxLevel(
+  zoneName: string | undefined,
+  targetIso: string,
+  reg: RegionalZoneSummaries
+): AlertLevel | null {
+  if (!zoneName) return null;
+  let best: AlertLevel | null = null;
+  const consider = (lv?: AlertLevel) => {
+    if (!lv) return;
+    best = best ? maxLevel(best, lv) : lv;
+  };
+
+  const m3rCode = findMeteo3RCode(zoneName);
+  if (m3rCode) consider(reg.m3r.get(m3rCode)?.[targetIso]);
+
+  const calCode = findCalabriaCode(zoneName);
+  if (calCode) consider(reg.calabria?.byDateArea.get(targetIso)?.[calCode]);
+
+  const lombDay = reg.lombardia?.byNormZoneDate.get(normalizeText(zoneName))?.get(targetIso);
+  if (lombDay) consider(lombDay.max);
+
+  return best;
+}
+
+function applyRegionalZoneSummariesToZone(
+  zone: ParsedGeoZone,
+  targetIso: string,
+  reg: RegionalZoneSummaries
+): ParsedGeoZone {
+  const regLevel = getRegionalZoneMaxLevel(zone.zoneName, targetIso, reg);
+  if (!regLevel || LEVEL_ORDER[regLevel] <= LEVEL_ORDER[zone.overallLevel]) return zone;
+  return {
+    ...zone,
+    overallLevel: regLevel,
+    overallLabel:
+      regLevel === 'red'
+        ? 'Elevata criticità (bollettino regionale)'
+        : regLevel === 'orange'
+          ? 'Moderata criticità (bollettino regionale)'
+          : 'Ordinaria criticità / Allerta gialla (bollettino regionale)',
+  };
+}
+
+function applyRegionalZoneSummariesToPaths(
+  paths: MapZonePath[],
+  targetIso: string,
+  reg: RegionalZoneSummaries
+): MapZonePath[] {
+  return paths.map((p) => {
+    const regLevel = getRegionalZoneMaxLevel(p.zoneName, targetIso, reg);
+    if (!regLevel || LEVEL_ORDER[regLevel] <= LEVEL_ORDER[p.overallLevel]) return p;
+    return { ...p, overallLevel: regLevel };
+  });
+}
+
 function wmoToItalian(code: number): string {
   switch (code) {
     case 0: return 'Cielo sereno';
@@ -2015,16 +2610,23 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
   }
 
   try {
-    const isEmiliaRomagna = normalizeText(region).includes('emilia');
+    const normReqRegion = normalizeText(region);
+    const isEmiliaRomagna = normReqRegion.includes('emilia');
+    const isToscanaHint = normReqRegion.includes('toscana');
 
-    const [bulletin, meteoAlarmAll, weather, erData] = await Promise.all([
-      loadDpcBulletin(force),
-      loadMeteoAlarmWarnings(),
-      loadWeather(lat, lon),
-      isEmiliaRomagna ? loadEmiliaRomagnaAlert() : Promise.resolve(null),
-    ]);
+    const [bulletin, meteoAlarmAll, weather, erData, regSummaries, toscanaHintData] =
+      await Promise.all([
+        loadDpcBulletin(force),
+        loadMeteoAlarmWarnings(),
+        loadWeather(lat, lon),
+        isEmiliaRomagna ? loadEmiliaRomagnaAlert() : Promise.resolve(null),
+        loadAllRegionalZoneSummaries(force),
+        isToscanaHint ? loadToscanaAlert(force) : Promise.resolve(null),
+      ]);
 
     const eff = resolveEffectiveBulletin(bulletin);
+    const todayIso = eff.effectiveDate;
+    const tomorrowIso = addDaysIso(eff.effectiveDate, 1);
 
     const todayZone = eff.todayPending
       ? undefined
@@ -2053,6 +2655,137 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
         : canonicalizeRegionName(todayZone?.region || tomorrowZone?.region || 'Italia');
     const normRegion = normalizeText(effectiveRegion).replace(/\s+/g, '');
 
+    const activeZoneName = todayZone?.zoneName || tomorrowZone?.zoneName;
+    const normZoneName = activeZoneName ? normalizeText(activeZoneName) : '';
+
+    const m3rZoneCode = findMeteo3RCode(activeZoneName);
+    const calabriaCode = !m3rZoneCode ? findCalabriaCode(activeZoneName) : null;
+    const lombToday =
+      !m3rZoneCode && !calabriaCode && normZoneName
+        ? regSummaries.lombardia?.byNormZoneDate.get(normZoneName)?.get(todayIso)
+        : undefined;
+    const lombTomorrow =
+      !m3rZoneCode && !calabriaCode && normZoneName
+        ? regSummaries.lombardia?.byNormZoneDate.get(normZoneName)?.get(tomorrowIso)
+        : undefined;
+
+    let regionalAlert: RegionalAlertOverlay | null = null;
+    let regionalSummaryToday: AlertLevel | undefined;
+    let regionalSummaryTomorrow: AlertLevel | undefined;
+
+    if (m3rZoneCode) {
+      regionalAlert = await loadMeteo3RAreaOverlay(m3rZoneCode, todayIso, tomorrowIso, force);
+      regionalSummaryToday = regSummaries.m3r.get(m3rZoneCode)?.[todayIso];
+      regionalSummaryTomorrow = regSummaries.m3r.get(m3rZoneCode)?.[tomorrowIso];
+    } else if (calabriaCode && regSummaries.calabria) {
+      const tLv = regSummaries.calabria.byDateArea.get(todayIso)?.[calabriaCode];
+      const nLv = regSummaries.calabria.byDateArea.get(tomorrowIso)?.[calabriaCode];
+      if (tLv || nLv) {
+        const areaNum = calabriaCode.replace('area', 'Area ');
+        regionalAlert = {
+          sourceLabel: 'Protezione Civile Calabria',
+          zoneCode: areaNum,
+          portalUrl: 'https://www.protezionecivilecalabria.it/',
+          todayLevels: tLv ? { 'Livello regionale': tLv } : {},
+          tomorrowLevels: nLv ? { 'Livello regionale': nLv } : {},
+          note:
+            regSummaries.calabria.notesByDate.get(todayIso) ||
+            regSummaries.calabria.notesByDate.get(tomorrowIso) ||
+            undefined,
+          issuedAt: regSummaries.calabria.issuedAt || undefined,
+        };
+        regionalSummaryToday = tLv;
+        regionalSummaryTomorrow = nLv;
+      }
+    } else if (lombToday || lombTomorrow) {
+      regionalAlert = {
+        sourceLabel: 'allertaLOM (Regione Lombardia)',
+        zoneCode: lombToday?.zoneCode || lombTomorrow?.zoneCode || '',
+        portalUrl: 'https://www.allertalom.regione.lombardia.it/allerta',
+        todayLevels: lombToday?.levels || {},
+        tomorrowLevels: lombTomorrow?.levels || {},
+      };
+      regionalSummaryToday = lombToday?.max;
+      regionalSummaryTomorrow = lombTomorrow?.max;
+    } else if (normRegion === 'toscana') {
+      const tosData = toscanaHintData ?? (await loadToscanaAlert(force));
+      const tLevels = tosData?.byDateLevels.get(todayIso) || {};
+      const nLevels = tosData?.byDateLevels.get(tomorrowIso) || {};
+      if (Object.keys(tLevels).length > 0 || Object.keys(nLevels).length > 0) {
+        regionalAlert = {
+          sourceLabel: 'CFR Toscana',
+          zoneCode: 'Quadro regionale',
+          portalUrl: 'https://www.regione.toscana.it/allertameteo',
+          todayLevels: tLevels,
+          tomorrowLevels: nLevels,
+          zoneWide: true,
+        };
+      }
+    }
+
+    const mergeDpcWithRegional = (
+      base: DpcZoneRisks | null,
+      regLevels?: Record<string, AlertLevel>,
+      summaryFallback?: AlertLevel
+    ): DpcZoneRisks | null => {
+      if (!base) return null;
+      if (!regLevels && !summaryFallback) return base;
+      const upgradeRisk = (cur: { level: AlertLevel; label: string }, rLv?: AlertLevel) => {
+        if (!rLv || LEVEL_ORDER[rLv] <= LEVEL_ORDER[cur.level]) return cur;
+        return {
+          level: rLv,
+          label:
+            rLv === 'red'
+              ? 'Elevata / Allerta rossa (regionale)'
+              : rLv === 'orange'
+                ? 'Moderata / Allerta arancione (regionale)'
+                : 'Ordinaria / Allerta gialla (regionale)',
+        };
+      };
+      const idraulico = upgradeRisk(base.idraulico, regLevels?.Idraulica);
+      const temporali = upgradeRisk(base.temporali, regLevels?.Temporali);
+      const idrogeologico = upgradeRisk(base.idrogeologico, regLevels?.Idrogeologica);
+      const regAllMax = regLevels ? maxLevel(...Object.values(regLevels)) : 'green';
+      const overallLevel = maxLevel(
+        base.overallLevel,
+        idraulico.level,
+        temporali.level,
+        idrogeologico.level,
+        regAllMax,
+        summaryFallback || 'green'
+      );
+      return {
+        ...base,
+        idraulico,
+        temporali,
+        idrogeologico,
+        overallLevel,
+        overallLabel:
+          overallLevel !== base.overallLevel
+            ? overallLevel === 'red'
+              ? 'Elevata criticità (bollettino regionale)'
+              : overallLevel === 'orange'
+                ? 'Moderata criticità (bollettino regionale)'
+                : 'Ordinaria criticità / Allerta gialla (bollettino regionale)'
+            : base.overallLabel,
+      };
+    };
+
+    // Only merge subzone-specific regional bulletins into the municipality's DPC alert level.
+    // Region-wide summaries (zoneWide: true, e.g. CFR Toscana) are shown for context without
+    // falsely elevating green inland zones.
+    const canMergeRegional = Boolean(regionalAlert && !regionalAlert.zoneWide);
+    const mergedToday = mergeDpcWithRegional(
+      toZoneRisks(todayZone),
+      canMergeRegional ? regionalAlert?.todayLevels : undefined,
+      canMergeRegional ? regionalSummaryToday : undefined
+    );
+    const mergedTomorrow = mergeDpcWithRegional(
+      toZoneRisks(tomorrowZone),
+      canMergeRegional ? regionalAlert?.tomorrowLevels : undefined,
+      canMergeRegional ? regionalSummaryTomorrow : undefined
+    );
+
     const meteoAlarmWarnings = meteoAlarmAll.filter((w) => {
       const wr = normalizeText(w.region).replace(/\s+/g, '');
       return wr === normRegion || wr.includes(normRegion) || normRegion.includes(wr);
@@ -2065,15 +2798,30 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
       ? maxLevel(...Object.values(erData.tomorrowLevels))
       : 'green';
 
+    const regMaxToday = canMergeRegional
+      ? maxLevel(
+          ...(regionalAlert ? Object.values(regionalAlert.todayLevels) : []),
+          regionalSummaryToday || 'green'
+        )
+      : 'green';
+    const regMaxTomorrow = canMergeRegional
+      ? maxLevel(
+          ...(regionalAlert ? Object.values(regionalAlert.tomorrowLevels) : []),
+          regionalSummaryTomorrow || 'green'
+        )
+      : 'green';
+
     // Only official Protezione Civile bulletins (DPC / regional PC) determine alert levels;
     // MeteoAlarm warnings remain informational only (e.g. yellow wind is not a DPC alert).
     const highestLevelToday = maxLevel(
-      todayZone?.overallLevel || 'green',
-      erMaxToday
+      mergedToday?.overallLevel || 'green',
+      erMaxToday,
+      regMaxToday
     );
     const highestLevelTomorrow = maxLevel(
-      tomorrowZone?.overallLevel || 'green',
-      erMaxTomorrow
+      mergedTomorrow?.overallLevel || 'green',
+      erMaxTomorrow,
+      regMaxTomorrow
     );
 
     const response: MunicipalityStatusResponse = {
@@ -2084,11 +2832,12 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
         lon,
       },
       bulletin: eff.meta,
-      dpcToday: toZoneRisks(todayZone),
-      dpcTomorrow: toZoneRisks(tomorrowZone),
+      dpcToday: mergedToday,
+      dpcTomorrow: mergedTomorrow,
       meteoAlarmWarnings,
       regionalPortal: findRegionalPortal(effectiveRegion),
       emiliaRomagna: erData,
+      regionalAlert,
       weather,
       highestLevelToday,
       highestLevelTomorrow,
@@ -2105,9 +2854,10 @@ app.get('/api/alerts/comune', async (req: Request, res: Response) => {
 app.get('/api/alerts/national', async (req: Request, res: Response) => {
   const force = req.query.refresh === '1';
   try {
-    const [bulletin, meteoAlarmWarnings] = await Promise.all([
+    const [bulletin, meteoAlarmWarnings, regSummaries] = await Promise.all([
       loadDpcBulletin(force),
       loadMeteoAlarmWarnings(),
+      loadAllRegionalZoneSummaries(force),
     ]);
 
     const formatZones = (zones: ParsedGeoZone[]): NationalZoneAlert[] =>
@@ -2133,16 +2883,24 @@ app.get('/api/alerts/national', async (req: Request, res: Response) => {
     };
 
     const eff = resolveEffectiveBulletin(bulletin);
+    const todayIso = eff.effectiveDate;
+    const tomorrowIso = addDaysIso(eff.effectiveDate, 1);
+    const mergedTodayZones = eff.todayZones.map((z) =>
+      applyRegionalZoneSummariesToZone(z, todayIso, regSummaries)
+    );
+    const mergedTomorrowZones = eff.tomorrowZones.map((z) =>
+      applyRegionalZoneSummariesToZone(z, tomorrowIso, regSummaries)
+    );
 
     const payload: NationalAlertsResponse = {
       bulletin: eff.meta,
-      todayAlerts: formatZones(eff.todayZones),
-      tomorrowAlerts: formatZones(eff.tomorrowZones),
+      todayAlerts: formatZones(mergedTodayZones),
+      tomorrowAlerts: formatZones(mergedTomorrowZones),
       meteoAlarmWarnings,
       stats: {
-        todayCounts: countLevels(eff.todayZones),
-        tomorrowCounts: countLevels(eff.tomorrowZones),
-        totalZones: eff.todayZones.length || bulletin.todayZones.length,
+        todayCounts: countLevels(mergedTodayZones),
+        tomorrowCounts: countLevels(mergedTomorrowZones),
+        totalZones: mergedTodayZones.length || bulletin.todayZones.length,
       },
       regionalPortals: REGIONAL_PORTALS,
       fetchedAt: new Date().toISOString(),
@@ -2158,7 +2916,10 @@ app.get('/api/alerts/national', async (req: Request, res: Response) => {
 app.get('/api/alerts/map-vector/:day', async (req: Request, res: Response) => {
   const day: 'today' | 'tomorrow' = req.params.day === 'tomorrow' ? 'tomorrow' : 'today';
   try {
-    const bulletin = await loadDpcBulletin();
+    const [bulletin, regSummaries] = await Promise.all([
+      loadDpcBulletin(),
+      loadAllRegionalZoneSummaries(),
+    ]);
     const eff = resolveEffectiveBulletin(bulletin);
     const isPending = day === 'tomorrow' ? eff.tomorrowPending : eff.todayPending;
 
@@ -2180,12 +2941,14 @@ app.get('/api/alerts/map-vector/:day', async (req: Request, res: Response) => {
       return;
     }
 
+    const targetIso = day === 'tomorrow' ? addDaysIso(eff.effectiveDate, 1) : eff.effectiveDate;
+    const rawPaths = day === 'tomorrow' ? eff.tomorrowPaths : eff.todayPaths;
     const payload: NationalMapResponse = {
       timestamp: bulletin.meta.timestamp,
       name: eff.meta.name,
       day,
       viewBox: `0 0 ${MAP_W} ${MAP_H}`,
-      zones: day === 'tomorrow' ? eff.tomorrowPaths : eff.todayPaths,
+      zones: applyRegionalZoneSummariesToPaths(rawPaths, targetIso, regSummaries),
     };
     res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
     res.json(payload);
@@ -2204,7 +2967,10 @@ app.get('/api/alerts/region-map/:day', async (req: Request, res: Response) => {
   }
 
   try {
-    const bulletin = await loadDpcBulletin();
+    const [bulletin, regSummaries] = await Promise.all([
+      loadDpcBulletin(),
+      loadAllRegionalZoneSummaries(),
+    ]);
     const eff = resolveEffectiveBulletin(bulletin);
     const canonicalRegion = canonicalizeRegionName(region);
     const isPending = day === 'tomorrow' ? eff.tomorrowPending : eff.todayPending;
@@ -2228,28 +2994,30 @@ app.get('/api/alerts/region-map/:day', async (req: Request, res: Response) => {
     }
 
     const cacheKey = `${eff.effectiveDate}|${day}|${normalizeText(canonicalRegion)}`;
-    const cached = bulletin.regionMapCache.get(cacheKey);
-    if (cached) {
-      res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
-      res.json(cached);
-      return;
+    let basePayload = bulletin.regionMapCache.get(cacheKey);
+    if (!basePayload) {
+      const built = buildRegionalMap(
+        day === 'tomorrow' ? eff.tomorrowFeatures : eff.todayFeatures,
+        day === 'tomorrow' ? eff.tomorrowZones : eff.todayZones,
+        canonicalRegion
+      );
+
+      basePayload = {
+        timestamp: bulletin.meta.timestamp,
+        name: `${canonicalRegion} · ${eff.meta.name}`,
+        day,
+        viewBox: built.viewBox,
+        zones: built.zones,
+      };
+      bulletin.regionMapCache.set(cacheKey, basePayload);
     }
 
-    const built = buildRegionalMap(
-      day === 'tomorrow' ? eff.tomorrowFeatures : eff.todayFeatures,
-      day === 'tomorrow' ? eff.tomorrowZones : eff.todayZones,
-      canonicalRegion
-    );
-
+    const targetIso = day === 'tomorrow' ? addDaysIso(eff.effectiveDate, 1) : eff.effectiveDate;
     const payload: NationalMapResponse = {
-      timestamp: bulletin.meta.timestamp,
-      name: `${canonicalRegion} · ${eff.meta.name}`,
-      day,
-      viewBox: built.viewBox,
-      zones: built.zones,
+      ...basePayload,
+      zones: applyRegionalZoneSummariesToPaths(basePayload.zones, targetIso, regSummaries),
     };
 
-    bulletin.regionMapCache.set(cacheKey, payload);
     res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate');
     res.json(payload);
   } catch (err) {

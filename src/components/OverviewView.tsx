@@ -144,6 +144,10 @@ export function OverviewView({
     selectedDay === 'today'
       ? status?.emiliaRomagna?.todayLevels
       : status?.emiliaRomagna?.tomorrowLevels;
+  const regLevels =
+    selectedDay === 'today'
+      ? status?.regionalAlert?.todayLevels
+      : status?.regionalAlert?.tomorrowLevels;
 
   const weather = status?.weather;
   const globalMin = weather?.daily.length
@@ -418,6 +422,42 @@ export function OverviewView({
                           </span>
                         ))}
                       </div>
+                    </div>
+                  )}
+
+                  {/* Official regional Protezione Civile alert block (Liguria, Piemonte, VdA, Lombardia, Calabria, Toscana) */}
+                  {status?.regionalAlert && regLevels && Object.keys(regLevels).length > 0 && (
+                    <div className="pt-3 border-t border-white/15">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-white">
+                          {status.regionalAlert.sourceLabel}
+                          {status.regionalAlert.zoneCode ? ` · ${status.regionalAlert.zoneCode}` : ''}
+                        </p>
+                        <a
+                          href={status.regionalAlert.portalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-medium text-white/90 underline underline-offset-2 inline-flex items-center gap-1 hover:text-white"
+                        >
+                          <span>Portale</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {Object.entries(regLevels).map(([label, lv]) => (
+                          <span key={label} className="inline-flex items-center gap-1">
+                            <span className="text-white/75">{label}:</span>
+                            <strong className={`font-semibold ${ON_DARK_LEVEL_TEXT[lv]}`}>
+                              {ALERT_META[lv].shortLabel}
+                            </strong>
+                          </span>
+                        ))}
+                      </div>
+                      {status.regionalAlert.note && (
+                        <p className="mt-1.5 text-[11px] leading-snug text-white/75 line-clamp-2">
+                          {status.regionalAlert.note}
+                        </p>
+                      )}
                     </div>
                   )}
 

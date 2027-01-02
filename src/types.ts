@@ -139,6 +139,17 @@ export interface BulletinMeta {
   tomorrowPending?: boolean;
 }
 
+export interface RegionalAlertOverlay {
+  sourceLabel: string;
+  zoneCode: string;
+  portalUrl: string;
+  todayLevels: Record<string, AlertLevel>;
+  tomorrowLevels: Record<string, AlertLevel>;
+  zoneWide?: boolean;
+  note?: string;
+  issuedAt?: string;
+}
+
 export interface MunicipalityStatusResponse {
   municipality: {
     name: string;
@@ -152,6 +163,7 @@ export interface MunicipalityStatusResponse {
   meteoAlarmWarnings: MeteoAlarmWarning[];
   regionalPortal: RegionalPortal;
   emiliaRomagna: EmiliaRomagnaAlert | null;
+  regionalAlert?: RegionalAlertOverlay | null;
   weather: WeatherPayload | null;
   highestLevelToday: AlertLevel;
   highestLevelTomorrow: AlertLevel;
