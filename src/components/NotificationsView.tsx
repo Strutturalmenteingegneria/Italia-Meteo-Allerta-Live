@@ -9,12 +9,14 @@ type ThemeMode = 'system' | 'light' | 'dark';
 interface NotificationsViewProps {
   isSupported: boolean;
   permission: NotificationPermission;
+  pushActive?: boolean;
   settings: NotificationSettings;
   log: NotificationLogEntry[];
   activeMunicipalityName?: string;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
-  onRequestPermission: () => Promise<{ ok: boolean; reason?: string }>;
+  onRequestPermission: () => Promise<{ ok: boolean; reason?: string; pushOk?: boolean }>;
+  onDisable?: () => Promise<void>;
   onUpdateSettings: (patch: Partial<NotificationSettings>) => void;
   onSendTest: () => Promise<boolean>;
   onClearLog: () => void;
@@ -23,12 +25,14 @@ interface NotificationsViewProps {
 export function NotificationsView({
   isSupported,
   permission,
+  pushActive = false,
   settings,
   log,
   activeMunicipalityName,
   theme,
   onThemeChange,
   onRequestPermission,
+  onDisable,
   onUpdateSettings,
   onSendTest,
   onClearLog,
@@ -39,13 +43,18 @@ export function NotificationsView({
   const handleToggleEnabled = async () => {
     setFeedback(null);
     if (settings.enabled && permission === 'granted') {
-      onUpdateSettings({ enabled: false });
+      if (onDisable) await onDisable();
+      else onUpdateSettings({ enabled: false });
       setFeedback('Notifiche disattivate.');
       return;
     }
     const res = await onRequestPermission();
     if (res.ok) {
-      setFeedback('Notifiche attivate correttamente sul dispositivo.');
+      setFeedback(
+        res.pushOk
+          ? 'Notifiche push in background attivate: riceverai gli avvisi anche ad app chiusa.'
+          : 'Notifiche locali attivate (ad app aperta). Verifica che le notifiche del sistema Android siano consentite.'
+      );
     } else if (res.reason) {
       setFeedback(res.reason);
     }
@@ -58,7 +67,9 @@ export function NotificationsView({
     setTesting(false);
     setFeedback(
       delivered
-        ? 'Notifica di test inviata al sistema Android / browser.'
+        ? pushActive
+          ? 'Notifica push reale inviata dal server al dispositivo.'
+          : 'Notifica di test inviata al sistema Android / browser.'
         : 'Avviso registrato nello storico qui sotto. Attiva prima le notifiche del browser per riceverlo come pop-up.'
     );
   };
@@ -91,11 +102,13 @@ export function NotificationsView({
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
                   {!isSupported
                     ? 'Il browser in uso non supporta le notifiche web.'
+                    : permission === 'granted' && settings.enabled && pushActive
+                    ? 'Push attive anche ad app chiusa: il server controlla i bollettini ogni 15 minuti.'
                     : permission === 'granted' && settings.enabled
-                    ? 'Attive: riceverai un avviso appena viene emessa una nuova criticità.'
+                    ? 'Attive ad app aperta: premi «Disattiva» e poi «Attiva notifiche» per abilitare le push in background.'
                     : permission === 'denied'
                     ? 'Bloccate dal browser: sblocca il permesso nelle impostazioni del sito.'
-                    : 'Attiva le notifiche per ricevere avvisi immediati su smartphone o desktop.'}
+                    : 'Attiva le notifiche per ricevere avvisi immediati anche ad app chiusa.'}
                 </p>
               </div>
 
@@ -154,7 +167,9 @@ export function NotificationsView({
                     Frequenza controllo automatico
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Mentre l’app è aperta o attiva in background su Android
+                    {pushActive
+                      ? 'Con push attive il server controlla ogni 15 minuti anche ad app chiusa'
+                      : 'Mentre l’app è aperta'}
                   </p>
                 </div>
                 <select

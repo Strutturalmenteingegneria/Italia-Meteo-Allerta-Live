@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import * as webpush from 'web-push';
 import type {
   AlertLevel,
   BulletinMeta,
@@ -5051,6 +5052,406 @@ app.get('/healthz', (_req: Request, res: Response) => {
   res.status(200).json({ ok: true, service: 'italia-meteo-allerta-live' });
 });
 
+// ---------- Web Push (VAPID) background notifications ----------
+const PUSH_DATA_DIR = process.env.PUSH_DATA_DIR
+  ? path.resolve(process.env.PUSH_DATA_DIR)
+  : path.resolve(__dirname, '.data');
+const VAPID_KEYS_PATH = path.join(PUSH_DATA_DIR, 'vapid-keys.json');
+const PUSH_SUBS_PATH = path.join(PUSH_DATA_DIR, 'push-subscriptions.json');
+const PUSH_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+const MAX_PUSH_SUBSCRIPTIONS = 5000;
+const MAX_SUB_MUNICIPALITIES = 10;
+
+interface PushMunicipality {
+  name: string;
+  region: string;
+  lat: number;
+  lon: number;
+}
+
+interface StoredPushSubscription {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  municipalities: PushMunicipality[];
+  minLevel: AlertLevel;
+  notifyMeteoAlarm: boolean;
+  soundEnabled: boolean;
+  sentKeys: string[];
+  updatedAt: string;
+}
+
+function ensurePushDataDir(): void {
+  try {
+    fs.mkdirSync(PUSH_DATA_DIR, { recursive: true });
+  } catch {
+    // Ignore
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  ensurePushDataDir();
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function initVapid(): { publicKey: string; privateKey: string; subject: string } {
+  const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
+  const envSubj = process.env.VAPID_SUBJECT?.trim() || 'mailto:noreply@italiameteoallertalive.invalid';
+
+  if (envPub && envPriv) {
+    webpush.setVapidDetails(envSubj, envPub, envPriv);
+    return { publicKey: envPub, privateKey: envPriv, subject: envSubj };
+  }
+
+  try {
+    if (fs.existsSync(VAPID_KEYS_PATH)) {
+      const saved = JSON.parse(fs.readFileSync(VAPID_KEYS_PATH, 'utf8')) as {
+        publicKey?: string;
+        privateKey?: string;
+        subject?: string;
+      };
+      if (saved.publicKey && saved.privateKey) {
+        const subj = saved.subject || envSubj;
+        webpush.setVapidDetails(subj, saved.publicKey, saved.privateKey);
+        return { publicKey: saved.publicKey, privateKey: saved.privateKey, subject: subj };
+      }
+    }
+  } catch {
+    // Regenerate below
+  }
+
+  const generated = webpush.generateVAPIDKeys();
+  const payload = {
+    publicKey: generated.publicKey,
+    privateKey: generated.privateKey,
+    subject: envSubj,
+  };
+  try {
+    writeJsonAtomic(VAPID_KEYS_PATH, payload);
+  } catch {
+    // Ephemeral fallback in memory
+  }
+  webpush.setVapidDetails(payload.subject, payload.publicKey, payload.privateKey);
+  console.warn(
+    '[push] Chiavi VAPID generate localmente. Imposta VAPID_PUBLIC_KEY e VAPID_PRIVATE_KEY nelle variabili ambiente per mantenere le iscrizioni push tra i redeploy.'
+  );
+  return payload;
+}
+
+const vapidConfig = initVapid();
+
+function loadPushSubscriptions(): StoredPushSubscription[] {
+  try {
+    if (!fs.existsSync(PUSH_SUBS_PATH)) return [];
+    const parsed = JSON.parse(fs.readFileSync(PUSH_SUBS_PATH, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as StoredPushSubscription[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+let pushSubscriptions: StoredPushSubscription[] = loadPushSubscriptions();
+
+function savePushSubscriptions(): void {
+  try {
+    writeJsonAtomic(PUSH_SUBS_PATH, pushSubscriptions);
+  } catch (err) {
+    console.warn('[push] salvataggio iscrizioni fallito:', (err as Error).message);
+  }
+}
+
+function isValidPushEndpoint(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || raw.length > 2048) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:') return true;
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeMinLevel(raw: unknown): AlertLevel {
+  return raw === 'orange' || raw === 'red' ? raw : 'yellow';
+}
+
+app.get('/api/push/public-key', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ publicKey: vapidConfig.publicKey, enabled: true });
+});
+
+app.post('/api/push/subscribe', (req: Request, res: Response) => {
+  const body = req.body as {
+    subscription?: { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+    municipalities?: unknown;
+    minLevel?: unknown;
+    notifyMeteoAlarm?: unknown;
+    soundEnabled?: unknown;
+  };
+
+  const sub = body?.subscription;
+  if (
+    !sub ||
+    !isValidPushEndpoint(sub.endpoint) ||
+    typeof sub.keys?.p256dh !== 'string' ||
+    !sub.keys.p256dh ||
+    typeof sub.keys?.auth !== 'string' ||
+    !sub.keys.auth
+  ) {
+    res.status(400).json({ error: 'Iscrizione push non valida.' });
+    return;
+  }
+
+  const rawCities = Array.isArray(body.municipalities) ? body.municipalities : [];
+  const municipalities: PushMunicipality[] = rawCities
+    .slice(0, MAX_SUB_MUNICIPALITIES)
+    .map((c) => {
+      const obj = c as { name?: unknown; region?: unknown; lat?: unknown; lon?: unknown };
+      return {
+        name: typeof obj?.name === 'string' ? obj.name.trim().slice(0, 120) : '',
+        region: typeof obj?.region === 'string' ? obj.region.trim().slice(0, 80) : 'Italia',
+        lat: Number(obj?.lat),
+        lon: Number(obj?.lon),
+      };
+    })
+    .filter((c) => c.name.length > 0 && Number.isFinite(c.lat) && Number.isFinite(c.lon));
+
+  const existingIdx = pushSubscriptions.findIndex((s) => s.endpoint === sub.endpoint);
+  const existingSent = existingIdx >= 0 ? pushSubscriptions[existingIdx].sentKeys : [];
+
+  const entry: StoredPushSubscription = {
+    endpoint: sub.endpoint,
+    keys: {
+      p256dh: sub.keys.p256dh,
+      auth: sub.keys.auth,
+    },
+    municipalities,
+    minLevel: normalizeMinLevel(body.minLevel),
+    notifyMeteoAlarm: body.notifyMeteoAlarm !== false,
+    soundEnabled: body.soundEnabled !== false,
+    sentKeys: existingSent,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (existingIdx >= 0) {
+    pushSubscriptions[existingIdx] = entry;
+  } else {
+    if (pushSubscriptions.length >= MAX_PUSH_SUBSCRIPTIONS) {
+      pushSubscriptions.shift();
+    }
+    pushSubscriptions.push(entry);
+  }
+  savePushSubscriptions();
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', (req: Request, res: Response) => {
+  const endpoint = (req.body as { endpoint?: unknown })?.endpoint;
+  if (typeof endpoint === 'string' && endpoint) {
+    pushSubscriptions = pushSubscriptions.filter((s) => s.endpoint !== endpoint);
+    savePushSubscriptions();
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/push/test', async (req: Request, res: Response) => {
+  const body = req.body as { endpoint?: unknown; municipalityName?: unknown };
+  const endpoint = typeof body?.endpoint === 'string' ? body.endpoint : '';
+  const target =
+    typeof body?.municipalityName === 'string' && body.municipalityName.trim()
+      ? body.municipalityName.trim().slice(0, 80)
+      : 'il tuo comune';
+
+  const sub = pushSubscriptions.find((s) => s.endpoint === endpoint);
+  if (!sub) {
+    res.status(404).json({ error: 'Iscrizione push non trovata.' });
+    return;
+  }
+
+  const payload = JSON.stringify({
+    title: 'Italia Meteo Allerta Live · Test push',
+    body: `Notifiche push in background attive per ${target}.`,
+    tag: `test-${Date.now()}`,
+    silent: !sub.soundEnabled,
+    url: '/?tab=panoramica',
+  });
+
+  try {
+    await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, payload, {
+      TTL: 3600,
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode === 404 || statusCode === 410) {
+      pushSubscriptions = pushSubscriptions.filter((s) => s.endpoint !== sub.endpoint);
+      savePushSubscriptions();
+    }
+    res.status(502).json({ error: 'Invio push non riuscito.' });
+  }
+});
+
+let pushCheckRunning = false;
+
+async function runBackgroundPushCheck(): Promise<void> {
+  if (pushCheckRunning || pushSubscriptions.length === 0) return;
+  pushCheckRunning = true;
+  try {
+    const [bulletin, meteoAlarmAll, regSummaries] = await Promise.all([
+      loadDpcBulletin(),
+      loadMeteoAlarmWarnings(),
+      loadAllRegionalZoneSummaries(),
+    ]);
+    const eff = resolveEffectiveBulletin(bulletin);
+    const todayIso = eff.effectiveDate;
+    const tomorrowIso = addDaysIso(eff.effectiveDate, 1);
+
+    let erData: EmiliaRomagnaAlert | null = null;
+    const hasErSub = pushSubscriptions.some((s) =>
+      s.municipalities.some((m) => normalizeText(m.region).includes('emilia'))
+    );
+    if (hasErSub) {
+      erData = await loadEmiliaRomagnaAlert().catch(() => null);
+    }
+
+    const deadEndpoints = new Set<string>();
+    let changed = false;
+
+    for (const sub of pushSubscriptions) {
+      if (!sub.municipalities.length) continue;
+      const sentSet = new Set(sub.sentKeys);
+
+      for (const m of sub.municipalities) {
+        const todayZone = eff.todayPending
+          ? undefined
+          : findZoneForMunicipality(
+              m.name,
+              eff.comuneToTodayZone,
+              eff.todayZones,
+              m.region,
+              { lat: m.lat, lon: m.lon },
+              eff.todayFeatures
+            );
+        const tomorrowZone = eff.tomorrowPending
+          ? undefined
+          : findZoneForMunicipality(
+              m.name,
+              eff.comuneToTomorrowZone,
+              eff.tomorrowZones,
+              m.region,
+              { lat: m.lat, lon: m.lon },
+              eff.tomorrowFeatures
+            );
+
+        const activeZoneName = todayZone?.zoneName || tomorrowZone?.zoneName;
+        const regToday = getRegionalZoneMaxLevel(activeZoneName, todayIso, regSummaries) || 'green';
+        const regTom = getRegionalZoneMaxLevel(activeZoneName, tomorrowIso, regSummaries) || 'green';
+
+        const isEr = normalizeText(m.region).includes('emilia');
+        const erToday = isEr && erData ? maxLevel(...Object.values(erData.todayLevels)) : 'green';
+        const erTom = isEr && erData ? maxLevel(...Object.values(erData.tomorrowLevels)) : 'green';
+
+        const lvToday = maxLevel(todayZone?.overallLevel || 'green', regToday, erToday);
+        const lvTom = maxLevel(tomorrowZone?.overallLevel || 'green', regTom, erTom);
+
+        const normReg = normalizeText(canonicalizeRegionName(m.region)).replace(/\s+/g, '');
+        const regionWarnings = sub.notifyMeteoAlarm
+          ? meteoAlarmAll.filter((w) => {
+              const wr = normalizeText(w.region).replace(/\s+/g, '');
+              return wr === normReg || wr.includes(normReg) || normReg.includes(wr);
+            })
+          : [];
+
+        const checks: Array<{ day: 'oggi' | 'domani'; level: AlertLevel; zone?: string }> = [
+          { day: 'oggi', level: lvToday, zone: todayZone?.zoneName },
+          { day: 'domani', level: lvTom, zone: tomorrowZone?.zoneName },
+        ];
+
+        for (const item of checks) {
+          if (item.level === 'green') continue;
+          if (LEVEL_ORDER[item.level] < LEVEL_ORDER[sub.minLevel]) continue;
+
+          const dedupeKey = `${eff.meta.timestamp}|${eff.effectiveDate}|${m.name}|${item.day}|${item.level}`;
+          if (sentSet.has(dedupeKey)) continue;
+
+          const levelLabel =
+            item.level === 'red'
+              ? 'Allerta rossa'
+              : item.level === 'orange'
+                ? 'Allerta arancione'
+                : 'Allerta gialla';
+          const parts = [
+            item.level === 'red'
+              ? 'Elevata criticità'
+              : item.level === 'orange'
+                ? 'Moderata criticità'
+                : 'Ordinaria criticità',
+          ];
+          if (item.zone) parts.push(`Zona: ${item.zone}`);
+          if (regionWarnings.length > 0) {
+            parts.push(regionWarnings.map((w) => w.eventIt).slice(0, 2).join(', '));
+          }
+
+          const payload = JSON.stringify({
+            title: `${levelLabel} (${item.day}) · ${m.name}`,
+            body: parts.join(' · '),
+            tag: dedupeKey,
+            silent: !sub.soundEnabled,
+            url: '/?tab=panoramica',
+          });
+
+          try {
+            await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, payload, {
+              TTL: 6 * 3600,
+              urgency: item.level === 'red' ? 'high' : 'normal',
+            });
+            sentSet.add(dedupeKey);
+            changed = true;
+          } catch (err) {
+            const statusCode = (err as { statusCode?: number }).statusCode;
+            if (statusCode === 404 || statusCode === 410) {
+              deadEndpoints.add(sub.endpoint);
+              break;
+            }
+          }
+        }
+        if (deadEndpoints.has(sub.endpoint)) break;
+      }
+
+      if (sentSet.size > sub.sentKeys.length) {
+        sub.sentKeys = Array.from(sentSet).slice(-150);
+      }
+    }
+
+    if (deadEndpoints.size > 0) {
+      pushSubscriptions = pushSubscriptions.filter((s) => !deadEndpoints.has(s.endpoint));
+      changed = true;
+    }
+    if (changed) savePushSubscriptions();
+  } catch (err) {
+    console.warn('[push] controllo periodico fallito:', (err as Error).message);
+  } finally {
+    pushCheckRunning = false;
+  }
+}
+
+async function warmServerCaches(): Promise<void> {
+  try {
+    await Promise.allSettled([
+      loadDpcBulletin(),
+      loadMeteoAlarmWarnings(),
+      loadAllRegionalZoneSummaries(),
+    ]);
+  } catch {
+    // Ignore warm errors
+  }
+}
+
 app.get('/download/play-store-grafiche.zip', (_req: Request, res: Response) => {
   const zipPath = path.resolve(__dirname, 'store', 'play-store-grafiche.zip');
   if (!fs.existsSync(zipPath)) {
@@ -5123,6 +5524,7 @@ async function startServer() {
             } else if (
               baseName === 'index.html' ||
               baseName === 'sw.js' ||
+              baseName === 'push-sw.js' ||
               baseName === 'registerSW.js' ||
               baseName === 'manifest.webmanifest'
             ) {
@@ -5146,6 +5548,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Italia Meteo Allerta Live server attivo su http://0.0.0.0:${PORT}`);
+    // Pre-warm official alert caches immediately so the very first user request is instant
+    void warmServerCaches().then(() => runBackgroundPushCheck());
+    setInterval(() => {
+      void warmServerCaches().then(() => runBackgroundPushCheck());
+    }, PUSH_CHECK_INTERVAL_MS);
   });
 }
 

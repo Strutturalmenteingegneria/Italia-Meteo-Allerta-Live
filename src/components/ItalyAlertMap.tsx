@@ -23,24 +23,53 @@ const FILL_COLORS: Record<AlertLevel, { light: string; dark: string }> = {
 
 const MAP_CLIENT_CACHE = new Map<string, { data: NationalMapResponse; fetchedAt: number }>();
 const MAP_CLIENT_TTL_MS = 5 * 60 * 1000;
-const MAP_CLIENT_MAX = 30;
+const MAP_CLIENT_MAX = 16;
+const MAP_LS_PREFIX = 'allerta_comune_map_v1:';
 
-function readCachedMap(key: string): NationalMapResponse | null {
-  const entry = MAP_CLIENT_CACHE.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.fetchedAt > MAP_CLIENT_TTL_MS) {
-    MAP_CLIENT_CACHE.delete(key);
-    return null;
-  }
-  return entry.data;
+function baseMapKey(day: 'today' | 'tomorrow', region?: string): string {
+  return `${day}|${region || '__italy__'}`;
 }
 
-function writeCachedMap(key: string, data: NationalMapResponse): void {
+function readCachedMap(key: string): { data: NationalMapResponse; stale: boolean } | null {
+  let entry = MAP_CLIENT_CACHE.get(key);
+  if (!entry) {
+    try {
+      const raw = localStorage.getItem(MAP_LS_PREFIX + key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { data: NationalMapResponse; fetchedAt: number };
+        if (parsed?.data && Array.isArray(parsed.data.zones)) {
+          entry = parsed;
+          MAP_CLIENT_CACHE.set(key, entry);
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  if (!entry) return null;
+  return {
+    data: entry.data,
+    stale: Date.now() - entry.fetchedAt > MAP_CLIENT_TTL_MS,
+  };
+}
+
+function writeCachedMap(key: string, data: NationalMapResponse, fallbackKey?: string): void {
+  const entry = { data, fetchedAt: Date.now() };
   if (MAP_CLIENT_CACHE.size >= MAP_CLIENT_MAX) {
     const oldestKey = MAP_CLIENT_CACHE.keys().next().value;
     if (oldestKey) MAP_CLIENT_CACHE.delete(oldestKey);
   }
-  MAP_CLIENT_CACHE.set(key, { data, fetchedAt: Date.now() });
+  MAP_CLIENT_CACHE.set(key, entry);
+  if (fallbackKey) {
+    MAP_CLIENT_CACHE.set(fallbackKey, entry);
+  }
+  // Persist under stable base key so next cold open shows the last map immediately
+  try {
+    const lsKey = MAP_LS_PREFIX + (fallbackKey || key);
+    localStorage.setItem(lsKey, JSON.stringify(entry));
+  } catch {
+    // Ignore quota errors
+  }
 }
 
 export function ItalyAlertMap({
@@ -53,29 +82,39 @@ export function ItalyAlertMap({
   onDarkSurface = false,
   hideLegend = false,
 }: ItalyAlertMapProps) {
-  const requestKey = `${day}|${region || '__italy__'}|${refreshToken || ''}`;
-  const initialCached = readCachedMap(requestKey);
+  const stableKey = baseMapKey(day, region);
+  const requestKey = `${stableKey}|${refreshToken || ''}`;
+  const initialExact = readCachedMap(requestKey);
+  const initialFallback = initialExact || readCachedMap(stableKey);
 
-  const [mapData, setMapData] = useState<NationalMapResponse | null>(initialCached);
-  const [loadedKey, setLoadedKey] = useState<string>(initialCached ? requestKey : '');
-  const [loading, setLoading] = useState(!initialCached);
+  const [mapData, setMapData] = useState<NationalMapResponse | null>(initialFallback?.data ?? null);
+  const [loadedBaseKey, setLoadedBaseKey] = useState<string>(initialFallback ? stableKey : '');
+  const [loading, setLoading] = useState(!initialFallback);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<MapZonePath | null>(null);
 
   useEffect(() => {
-    const cached = readCachedMap(requestKey);
+    const exact = readCachedMap(requestKey);
+    const fallback = exact || readCachedMap(stableKey);
     setSelected(null);
     setError(null);
-    if (cached) {
-      setMapData(cached);
-      setLoadedKey(requestKey);
+
+    if (fallback) {
+      setMapData(fallback.data);
+      setLoadedBaseKey(stableKey);
       setLoading(false);
+    }
+
+    // Fresh exact hit → no network fetch needed
+    if (exact && !exact.stale) {
       return;
     }
 
     const controller = new AbortController();
-    setLoading(true);
-    setMapData(null);
+    if (!fallback) {
+      setLoading(true);
+      setMapData(null);
+    }
 
     const endpoint = region
       ? `/api/alerts/region-map/${day}?region=${encodeURIComponent(region)}&v=2${refreshToken ? `&ts=${encodeURIComponent(refreshToken)}` : ''}`
@@ -87,12 +126,12 @@ export function ItalyAlertMap({
         return (await res.json()) as NationalMapResponse;
       })
       .then((json) => {
-        writeCachedMap(requestKey, json);
+        writeCachedMap(requestKey, json, stableKey);
         setMapData(json);
-        setLoadedKey(requestKey);
+        setLoadedBaseKey(stableKey);
       })
       .catch((err) => {
-        if ((err as Error).name !== 'AbortError') {
+        if ((err as Error).name !== 'AbortError' && !fallback) {
           setError('Impossibile caricare la mappa.');
         }
       })
@@ -101,9 +140,9 @@ export function ItalyAlertMap({
       });
 
     return () => controller.abort();
-  }, [day, region, refreshToken, requestKey]);
+  }, [day, region, refreshToken, requestKey, stableKey]);
 
-  const activeMapData = loadedKey === requestKey ? mapData : null;
+  const activeMapData = loadedBaseKey === stableKey ? mapData : null;
 
   if (loading && !activeMapData) {
     return (

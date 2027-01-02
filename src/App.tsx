@@ -52,6 +52,8 @@ type ThemeMode = 'system' | 'light' | 'dark';
 const MUNICIPALITIES_KEY = 'allerta_comune_saved_v1';
 const ACTIVE_ID_KEY = 'allerta_comune_active_id_v1';
 const THEME_KEY = 'allerta_comune_theme_v1';
+const STATUS_CACHE_KEY = 'allerta_comune_status_cache_v1';
+const NATIONAL_CACHE_KEY = 'allerta_comune_national_cache_v1';
 
 function loadSavedMunicipalities(): SavedMunicipality[] {
   try {
@@ -61,6 +63,28 @@ function loadSavedMunicipalities(): SavedMunicipality[] {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function loadCachedStatusMap(): Record<string, MunicipalityStatusResponse> {
+  try {
+    const raw = localStorage.getItem(STATUS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, MunicipalityStatusResponse>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadCachedNationalData(): NationalAlertsResponse | null {
+  try {
+    const raw = localStorage.getItem(NATIONAL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as NationalAlertsResponse;
+    return parsed && parsed.bulletin ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -103,11 +127,15 @@ export default function App() {
     }
   });
 
-  const [statusMap, setStatusMap] = useState<Record<string, MunicipalityStatusResponse>>({});
+  const [statusMap, setStatusMap] = useState<Record<string, MunicipalityStatusResponse>>(
+    loadCachedStatusMap
+  );
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
 
-  const [nationalData, setNationalData] = useState<NationalAlertsResponse | null>(null);
+  const [nationalData, setNationalData] = useState<NationalAlertsResponse | null>(
+    loadCachedNationalData
+  );
   const [loadingNational, setLoadingNational] = useState(false);
   const [nationalError, setNationalError] = useState<string | null>(null);
 
@@ -121,9 +149,12 @@ export default function App() {
   const {
     isSupported: notifSupported,
     permission: notifPermission,
+    pushActive,
     settings: notifSettings,
     log: notifLog,
     requestPermissionAndEnable,
+    disableNotifications,
+    syncPushSubscription,
     updateSettings,
     clearLog,
     sendTestNotification,
@@ -168,6 +199,47 @@ export default function App() {
       // Ignore
     }
   }, [activeId]);
+
+  // Persist last fetched screen data so cold opens render immediately (SWR)
+  useEffect(() => {
+    try {
+      if (Object.keys(statusMap).length > 0) {
+        localStorage.setItem(STATUS_CACHE_KEY, JSON.stringify(statusMap));
+      } else {
+        localStorage.removeItem(STATUS_CACHE_KEY);
+      }
+    } catch {
+      // Ignore quota errors
+    }
+  }, [statusMap]);
+
+  useEffect(() => {
+    try {
+      if (nationalData) {
+        localStorage.setItem(NATIONAL_CACHE_KEY, JSON.stringify(nationalData));
+      }
+    } catch {
+      // Ignore quota errors
+    }
+  }, [nationalData]);
+
+  // Keep server-side Web Push subscription synced whenever cities or notification prefs change
+  useEffect(() => {
+    if (!pushActive || !notifSettings.enabled || notifPermission !== 'granted') return;
+    const timer = setTimeout(() => {
+      syncPushSubscription(municipalities).catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [
+    pushActive,
+    notifSettings.enabled,
+    notifSettings.minLevel,
+    notifSettings.notifyMeteoAlarm,
+    notifSettings.soundEnabled,
+    notifPermission,
+    municipalities,
+    syncPushSubscription,
+  ]);
 
   const activeMunicipality =
     municipalities.find((m) => m.id === activeId) ?? municipalities[0] ?? null;
@@ -251,6 +323,21 @@ export default function App() {
       loadNationalAlerts(false);
     }
   }, [tab, nationalData, loadingNational, loadNationalAlerts]);
+
+  // Refresh when returning from background if cached data is older than 2 minutes
+  useEffect(() => {
+    if (!activeMunicipality) return;
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      const cur = statusMap[activeMunicipality.id];
+      const ageMs = cur?.fetchedAt ? Date.now() - new Date(cur.fetchedAt).getTime() : Infinity;
+      if (ageMs > 2 * 60 * 1000) {
+        loadActiveStatus(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [activeMunicipality, statusMap, loadActiveStatus]);
 
   // Periodic background alert check while app is open
   useEffect(() => {
@@ -569,12 +656,14 @@ export default function App() {
               <NotificationsView
                 isSupported={notifSupported}
                 permission={notifPermission}
+                pushActive={pushActive}
                 settings={notifSettings}
                 log={notifLog}
                 activeMunicipalityName={activeMunicipality?.name}
                 theme={theme}
                 onThemeChange={setTheme}
-                onRequestPermission={requestPermissionAndEnable}
+                onRequestPermission={() => requestPermissionAndEnable(municipalities)}
+                onDisable={disableNotifications}
                 onUpdateSettings={updateSettings}
                 onSendTest={() => sendTestNotification(activeMunicipality?.name)}
                 onClearLog={clearLog}
